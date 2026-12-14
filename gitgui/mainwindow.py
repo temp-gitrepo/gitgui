@@ -7,6 +7,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -60,6 +61,8 @@ class MainWindow(QMainWindow):
         target = start_path or self.settings.value("last_repo", "")
         if target:
             self.open_repo(target, silent=True)
+            if not self.client and os.path.isdir(target) and shutil.which("git"):
+                QTimer.singleShot(0, lambda: self.open_repo(target))   # 창이 뜬 뒤 열지 못한 이유를 알린다
         else:   # 아무것도 지정되지 않으면 현재 폴더가 저장소일 때만 열되, 목록에는 올리지 않는다
             self.open_repo(os.getcwd(), silent=True, remember=False)
         if self.repo_list.count() == 0:   # 저장소를 열지 못했거나 목록에 올리지 않았어도 목록은 보여 준다
@@ -589,7 +592,8 @@ class MainWindow(QMainWindow):
         if not d:
             return
         if not GitClient.find_repo(d):
-            if os.path.exists(os.path.join(d, ".git")):     # 저장소인데 git 이 거부함 — 새로 만들면 안 된다
+            if (os.path.exists(os.path.join(d, ".git")) or GitClient.inside_git_dir(d)
+                    or GitClient.untrusted_dir(GitClient.repo_error(d))):   # 저장소인데 git 이 거부함 — 새로 만들면 안 된다
                 self.open_repo(d)                           # git 의 오류 내용을 보여 준다
                 return
             if self._search_repos(d):                       # 상위 폴더를 고른 경우
@@ -656,15 +660,20 @@ class MainWindow(QMainWindow):
                                  use_cache=True)
         return True
 
-    def _close_repo(self):
-        """현재 저장소를 닫고 빈 화면으로(목록에는 남김)."""
-        self.client = None
+    def _clear_views(self):
+        """저장소 내용을 보여 주는 칸을 모두 비운다."""
         self._current_commit = None
         for m in (self.unstaged_model, self.staged_model, self.commit_files_model):
             m.set_items([])
         self.log_model.set_commits([])
         self.tree.clear()
         self.diff_panel.show_text("")
+        self.op_bar.hide()
+
+    def _close_repo(self):
+        """현재 저장소를 닫고 빈 화면으로(목록에는 남김)."""
+        self.client = None
+        self._clear_views()
         self.setWindowTitle("GitGui")
         self.status_label.setText(tr("저장소 없음"))
         self._set("last_repo", "")
@@ -774,7 +783,12 @@ class MainWindow(QMainWindow):
             if str(self.settings.value("last_repo", "") or "") == path:
                 self._set("last_repo", "")
             if not silent:
-                QMessageBox.warning(self, tr("폴더 없음"), tr(f"폴더를 찾을 수 없습니다:\n{path}"))
+                message = tr(f"폴더를 찾을 수 없습니다:\n{path}")
+                target = os.path.realpath(path)
+                if os.path.normcase(target) != os.path.normcase(os.path.abspath(path)):   # 끊긴 링크
+                    message += "\n\n" + tr(f"심볼릭 링크가 가리키는 곳이 없습니다:\n{target}\n"
+                                            "gitgui.sh 로 실행 중이면 그 폴더를 GITGUI_BINDS 에 넣고 다시 실행하세요.")
+                QMessageBox.warning(self, tr("폴더 없음"), message)
             return
         try:
             top = GitClient.find_repo(path)
@@ -783,9 +797,10 @@ class MainWindow(QMainWindow):
             return
         if not top:
             if not silent:
-                QMessageBox.warning(self, tr("저장소 아님"), tr(f"Git 저장소가 아닙니다:\n{path}")
-                                    + "\n\n" + GitClient.repo_error(path))
+                self._explain_open_failure(path, reorder=reorder, remember=remember)
             return
+        if self.client and self._pkey(self.client.workdir) != self._pkey(top):
+            self._clear_views()   # 새 저장소를 읽지 못해도 앞 저장소의 내용이 남아 있지 않게
         self.client = GitClient(top)
         # 브랜치 체크박스 필터는 ref 이름(예: "refs/heads/master")으로 저장되는데,
         # 저장소를 바꿔도 같은 이름이 쓰일 수 있어 이전 저장소의 필터가 그대로
@@ -799,6 +814,28 @@ class MainWindow(QMainWindow):
             # 목록에서 클릭한 경우 git 이 돌려준 경로(top)가 아니라 클릭한 항목의 경로로 비교·표시한다.
             self._remember_repo(path if not reorder else top, reorder=reorder)
         self.refresh()
+
+    def _explain_open_failure(self, path: str, **open_args):
+        """저장소를 열지 못한 이유를 보여 준다. 소유자가 달라 거부된 것이면 신뢰 목록에 넣을지 묻는다."""
+        error = GitClient.repo_error(path)
+        directory = GitClient.untrusted_dir(error)
+        if not directory:
+            QMessageBox.warning(self, tr("저장소 아님"), tr(f"Git 저장소가 아닙니다:\n{path}") + "\n\n" + error)
+            return
+        if QMessageBox.question(
+                self, tr("신뢰하지 않는 저장소"),
+                tr(f"폴더 소유자가 달라 git 이 열기를 거부했습니다:\n{directory}\n\n"
+                   "이 폴더를 git 신뢰 목록(safe.directory)에 추가하고 열까요?")) != QMessageBox.Yes:
+            return
+        try:
+            GitClient.trust_dir(directory)
+        except GitError as e:
+            QMessageBox.critical(self, tr("git 오류"), str(e))
+            return
+        if GitClient.find_repo(path):
+            self.open_repo(path, **open_args)
+        else:
+            QMessageBox.warning(self, tr("저장소 아님"), GitClient.repo_error(path))
 
     def _remember_repo(self, path: str, reorder: bool = True):
         """최근 연 저장소 목록에 추가하고 좌측 목록을 다시 그린다.
@@ -1155,6 +1192,8 @@ class MainWindow(QMainWindow):
             return
         try:
             self._apply_refresh(data)
+            if data["log_error"]:
+                QMessageBox.warning(self, tr("git 오류"), tr("커밋 기록을 읽지 못했습니다.") + "\n\n" + data["log_error"])
         except Exception as e:
             from . import crashlog
             crashlog.log_exception(*sys.exc_info(), context="refresh()")
@@ -1171,19 +1210,23 @@ class MainWindow(QMainWindow):
         on_step(2, total, tr("브랜치·태그·스태시 읽는 중"))
         refs = client.refs()
         stashes = client.stashes()
-        names = [r.name for r in refs if r.kind in ("local", "remote") and ref_filter.get(r.full, True)]
-        if not any(r.is_head for r in refs):   # 분리된 HEAD: 어느 브랜치에도 없을 수 있으므로 HEAD 자체를 항상 보여 준다
+        names = [r.full for r in refs if r.kind in ("local", "remote") and ref_filter.get(r.full, True)]
+        head = client.head_hash()   # 커밋이 없는 브랜치에 있으면 빈 문자열
+        if head and not any(r.is_head for r in refs):   # 분리된 HEAD: 어느 브랜치에도 없을 수 있으므로 HEAD 자체를 항상 보여 준다
             names.append("HEAD")
-        # 브랜치를 전부 체크 해제했으면 그래프를 비운다. log(refs=[]) 는 HEAD 를
-        # 보여주므로 그대로 부르면 체크를 다 꺼도 현재 브랜치 커밋이 남는다.
-        all_off = not names and any(r.kind in ("local", "remote") for r in refs)
         on_step(3, total, tr("커밋 기록 읽는 중"))
-        commits = [] if all_off else client.log(refs=names)
+        # 브랜치를 전부 체크 해제했으면 names 가 비고 그래프도 비운다(log(refs=[]) 는 HEAD 를 보여 준다).
+        commits, log_error = [], ""
+        if names:
+            try:
+                commits = client.log(refs=names)
+            except GitError as e:      # 기록만 못 읽어도 저장소는 연다
+                log_error = str(e)
         on_step(4, total, tr("진행 중인 작업 확인 중"))
         op = client.current_operation()
         changed = st.unstaged or st.staged or st.conflicts
-        head = client.head_hash()   # 변경이 있어도 필요하다: '작업 트리' 행을 HEAD 커밋 바로 위에 넣는다
-        return {"st": st, "refs": refs, "stashes": stashes, "commits": commits, "op": op, "head": head}
+        return {"st": st, "refs": refs, "stashes": stashes, "commits": commits, "op": op, "head": head,
+                "log_error": log_error}
 
     def _apply_refresh(self, data: dict):
         st, refs, stashes = data["st"], data["refs"], data["stashes"]
@@ -2215,7 +2258,6 @@ class MainWindow(QMainWindow):
     def _open_terminal(self):
         if not self.client:
             return
-        import shutil
         import subprocess
         wd = self.client.workdir
         if sys.platform == "win32":

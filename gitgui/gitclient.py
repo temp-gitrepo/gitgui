@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -67,6 +69,22 @@ class FileChange:
             return "U"
         code = (self.index_status if self.staged else self.work_status).strip()
         return code if code in ("M", "A", "D", "R", "C", "T", "?", "!") else "M"
+
+
+def _clean_env():
+    """git 을 부르는 데 방해가 되는 환경 변수를 지운다."""
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):   # 있으면 모든 폴더가 한 저장소로 읽힌다
+        os.environ.pop(key, None)
+    # 리눅스 실행 파일(PyInstaller)은 딸려 온 라이브러리 폴더를 LD_LIBRARY_PATH 에 넣는다.
+    # git·ssh 가 그 라이브러리를 잡으면 실패하므로 원래 값으로 돌린다.
+    if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+        original = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+        os.environ.pop("LD_LIBRARY_PATH", None)
+        if original is not None:
+            os.environ["LD_LIBRARY_PATH"] = original
+
+
+_clean_env()
 
 
 @dataclass
@@ -183,6 +201,8 @@ class GitClient:
     @staticmethod
     def find_repo(path: str) -> Optional[str]:
         path = os.path.abspath(path)
+        if os.path.basename(path) == ".git":      # .git 폴더를 고른 것은 그 저장소를 고른 것
+            path = os.path.dirname(path)
         try:
             out = subprocess.run(
                 ["git", "rev-parse", "--show-toplevel"],
@@ -191,17 +211,38 @@ class GitClient:
             )
             if out.returncode == 0:
                 return out.stdout.strip()
-        except FileNotFoundError:
-            raise
+        except (NotADirectoryError, PermissionError):
+            return None
         return None
 
     @staticmethod
     def repo_error(path: str) -> str:
         """find_repo 가 실패한 이유(git 이 낸 오류 그대로)."""
-        return subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], cwd=path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
-        ).stderr.strip()
+        try:
+            return subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"], cwd=path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
+            ).stderr.strip()
+        except OSError as e:
+            return str(e)
+
+    @staticmethod
+    def inside_git_dir(path: str) -> bool:
+        """bare 저장소나 .git 안쪽 폴더인지(여기에 git init 을 하면 안 된다)."""
+        try:
+            return GitClient(path)._run("rev-parse", "--is-inside-git-dir", check=False).strip() == "true"
+        except OSError:
+            return False
+
+    @staticmethod
+    def untrusted_dir(error: str) -> str:
+        """소유자가 달라 git 이 거부한 경우, git 이 알려 준 신뢰 대상 경로. 그 외에는 빈 문자열."""
+        m = re.search(r"--add safe\.directory\s+(.+)", error)
+        return m.group(1).strip().strip("'\"") if m else ""
+
+    @staticmethod
+    def trust_dir(directory: str):
+        GitClient(os.path.expanduser("~"))._run("config", "--global", "--add", "safe.directory", directory)
 
     # ------------------------------------------------------ 저장소 만들기/찾기
     @staticmethod
@@ -227,9 +268,15 @@ class GitClient:
         base_depth = root.rstrip("\\/").count(os.sep)
         skip = {"node_modules", ".venv", "venv", "__pycache__", ".git"}
         last_emit = 0.0
-        for cur, dirs, files in os.walk(root):
+        seen = set()      # 링크를 따라가므로 같은 실제 폴더는 한 번만 본다(링크가 빙 도는 경우 포함)
+        for cur, dirs, files in os.walk(root, followlinks=True):
             if is_cancelled and is_cancelled():
                 raise Cancelled()
+            real = os.path.realpath(cur)
+            if real in seen:
+                dirs[:] = []
+                continue
+            seen.add(real)
             now = time.monotonic()
             if on_step and now - last_emit > 0.05:   # 폴더마다 보내면 화면이 밀리므로 0.05초 간격
                 last_emit = now
@@ -304,11 +351,11 @@ class GitClient:
         for line in out.splitlines():
             if not line.strip():
                 continue
-            flag, rest = line[0], line[1:].split()
+            flag, rest = line[0], line[1:].split(" ", 1)
             if len(rest) < 2:
                 continue
             state = {"-": tr("초기화 안 됨"), "+": tr("다른 커밋"), "U": tr("충돌")}.get(flag, tr("정상"))
-            res.append((rest[1], state, rest[0][:9]))
+            res.append((re.sub(r" \([^()]*\)$", "", rest[1]), state, rest[0][:9]))   # 경로의 공백은 남기고 뒤의 (설명)만 뗀다
         return res
 
     def submodule_update(self) -> str:
@@ -348,10 +395,10 @@ class GitClient:
                 # ordinary / renamed change
                 #  "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"
                 #  "2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>"  (+ 다음 토큰이 orig path)
-                fields = tok.split(" ")
-                xy = fields[1]
                 renamed = tok.startswith("2 ")
-                path = fields[-1] if not renamed else fields[-1]
+                fields = tok.split(" ", 9 if renamed else 8)    # 마지막 칸(경로)에는 공백이 있을 수 있다
+                xy = fields[1]
+                path = fields[-1]
                 orig = None
                 if renamed:
                     orig = tokens[i + 1]
@@ -363,8 +410,7 @@ class GitClient:
                     st.unstaged.append(FileChange(path, idx_s, work_s, orig, staged=False))
             elif tok.startswith("u "):
                 # unmerged (conflict): "u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>"
-                fields = tok.split(" ")
-                path = fields[-1]
+                path = tok.split(" ", 10)[-1]
                 fc = FileChange(path, "U", "U", conflicted=True)
                 st.conflicts.append(fc)
             elif tok.startswith("? "):
@@ -384,7 +430,10 @@ class GitClient:
             rec = rec.strip("\n")
             if not rec:
                 continue
-            h, sh, par, an, ae, at, refs, sub = rec.split(_UNIT)
+            fields = rec.split(_UNIT, 7)
+            if len(fields) != 8:      # 제목에 구분 문자가 섞인 조각
+                continue
+            h, sh, par, an, ae, at, refs, sub = fields
             commits.append(Commit(
                 hash=h, short=sh,
                 parents=par.split() if par else [],
@@ -407,13 +456,16 @@ class GitClient:
         # --topo-order: 한 브랜치의 커밋을 이어서 보여 준다. 날짜순은 브랜치가 섞여 긴 선이 여러 개 생기고,
         # 글이 그 선들 오른쪽에 한 줄로 정렬돼 보였다.
         args = ["log", f"--pretty=format:{self._LOG_FMT}", f"-n{limit}", "--topo-order",
-                "--decorate=full"]
+                "--decorate=full", "--no-show-signature", "--encoding=UTF-8"]
+        stdin_text = None
         if refs is None:
             args.append("--all")
         elif refs:
-            args.extend(refs)
-            args.append("--")
-        commits = self._parse_commits(self._run(*args, check=False))
+            # 브랜치가 많으면 명령줄 길이 한계를 넘어 저장소가 열리지 않으므로 표준 입력으로 넘긴다.
+            # --ignore-missing: 객체가 사라진 ref 하나 때문에 그래프 전체가 비지 않게 한다.
+            args += ["--ignore-missing", "--stdin"]
+            stdin_text = "".join(f"{r}\n" for r in refs)
+        commits = self._parse_commits(self._run(*args, stdin_text=stdin_text))
         # 공통 조상이 없는 히스토리가 섞이면 첫 커밋(부모 없음)들을 맨 아래로 내린다. 그러면 먼저 나온 줄기가
         # 끝까지 열려 있어, 다른 히스토리가 같은 칸에 이어 붙지 않고 옆 칸에 그려진다.
         return ([c for c in commits if c.parents] +
@@ -589,7 +641,7 @@ class GitClient:
         return self._run("show", "--stat", "--patch", "--format=fuller", commit_hash, check=False)
 
     def head_hash(self) -> str:
-        return self._run("rev-parse", "HEAD", check=False).strip()
+        return self._run("rev-parse", "-q", "--verify", "HEAD", check=False).strip()
 
     def commit_files(self, commit_hash: str) -> list:
         """커밋에서 변경된 파일 목록(우측 파일 패널용). FileChange 를 재사용한다."""

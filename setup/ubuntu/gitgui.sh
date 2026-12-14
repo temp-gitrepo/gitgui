@@ -7,7 +7,7 @@
 #
 # 환경 변수
 #   GITGUI_ROOT   chroot 위치 (기본 /opt/gitgui-root)
-#   GITGUI_BINDS  저장소가 /home /tmp /media /mnt 밖에 있을 때 같이 연결할 폴더들 (공백 구분, 예: "/work /data")
+#   GITGUI_BINDS  /opt /var 처럼 자동으로 연결하지 않는 곳에 저장소가 있을 때 같이 연결할 폴더들 (공백 구분)
 #   GITGUI_MIRROR 우분투 미러 주소 (기본 http://archive.ubuntu.com/ubuntu)
 #   GITGUI_UMOUNT=1  메뉴 없이 마운트를 해제하고 끝낸다
 # 프록시는 http_proxy / https_proxy 를 export 해 두면 설치 때 그대로 쓴다.
@@ -15,7 +15,19 @@
 ROOT="${GITGUI_ROOT:-/opt/gitgui-root}"
 SUITE=focal
 MIRROR="${GITGUI_MIRROR:-http://archive.ubuntu.com/ubuntu}"
-BINDS="/home /tmp /media /mnt $GITGUI_BINDS"   # 같은 경로로 연결할 호스트 폴더. 저장소와 이 프로그램이 이 안에 있어야 한다.
+# 같은 경로로 연결할 호스트 폴더. 저장소와 이 프로그램이 이 안에 있어야 한다.
+# /data /work 처럼 따로 만든 최상위 폴더도 연결한다. 연결하지 않으면 그곳을 가리키는 심볼릭 링크가 안에서 끊겨 저장소가 안 열린다.
+# 시스템 폴더는 뺀다(/opt 는 chroot 자신이 있어 연결하면 안 된다).
+extra_dirs() {
+    local d
+    for d in /*; do
+        case "$d" in
+            /bin|/boot|/cdrom|/dev|/etc|/home|/lib*|/lost+found|/media|/mnt|/opt|/proc|/root|/run|/sbin|/snap|/sys|/tmp|/usr|/var) ;;
+            *) [ -d "$d" ] && printf '%s ' "$d" ;;
+        esac
+    done
+}
+BINDS="/home /tmp /media /mnt $(extra_dirs)$GITGUI_BINDS"
 HERE="$(cd "$(dirname "$0")/../.." && pwd -P)"
 PYSIDE_SPEC='PySide6-Essentials>=6.6,<6.8'      # 6.7 까지가 focal 의 Python 3.8 을 지원한다. 앱은 Core/Gui/Widgets 만 쓴다.
 

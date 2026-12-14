@@ -41,7 +41,7 @@ python run.py [저장소_경로]
 - **sudo 를 붙이지 않는다.** 스크립트가 필요한 순간에만(설치·마운트) 비밀번호를 묻는다. root 로 실행하면 거부한다.
 - 이름 앞에 `./` 를 붙여야 한다(없으면 "명령을 찾을 수 없습니다"). 안 되면 `chmod +x setup/ubuntu/gitgui.sh`, 윈도우에서 복사해 `bad interpreter` 가 나오면 메뉴 2번이 줄바꿈을 고쳐 준다(또는 `sed -i 's/$//' setup/ubuntu/gitgui.sh`).
 - 프록시는 `http_proxy`/`https_proxy` 를 export 한 뒤 1번을 한다.
-- 저장소와 이 프로그램은 `/home`, `/tmp`, `/media`, `/mnt` 아래에 있어야 한다. 다른 곳이면 `GITGUI_BINDS="/work" ./setup/ubuntu/gitgui.sh` 처럼 폴더를 더 연결한다.
+- `/home`, `/tmp`, `/media`, `/mnt` 와 `/data`·`/work` 처럼 따로 만든 최상위 폴더는 자동으로 연결한다(심볼릭 링크가 그곳을 가리켜도 열린다). `/opt`, `/var` 처럼 시스템 폴더에 저장소가 있으면 `GITGUI_BINDS="/var/repos" ./setup/ubuntu/gitgui.sh` 처럼 더 연결한다.
 - 연결 해제: 메뉴 4번 또는 `GITGUI_UMOUNT=1 ./setup/ubuntu/gitgui.sh` (재부팅해도 풀린다). 다른 앱 창이 떠 있으면 해제하지 않고 남긴다.
 - 앱 안의 git 은 20.04 의 git 2.25 이다(14.04 의 1.9.1 이 아님).
 - 도구 메뉴의 "탐색기에서 열기"는 기본 파일 관리자로, "터미널 열기"는 설치된 터미널 프로그램으로 열린다(없으면 안내 창).
