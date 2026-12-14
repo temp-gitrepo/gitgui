@@ -15,10 +15,10 @@ from PySide6.QtCore import QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon,
                            QKeySequence, QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
-                               QDialog, QFileDialog, QHBoxLayout, QInputDialog,
+                               QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-                               QPushButton, QSplitter, QStackedWidget,
+                               QPushButton, QScrollArea, QSplitter, QStackedWidget,
                                QStyleFactory, QTableView, QTextBrowser, QToolBar,
                                QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
@@ -299,7 +299,16 @@ class MainWindow(QMainWindow):
         self.commit_detail_label.setTextFormat(Qt.RichText)
         self.commit_detail_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
         self.commit_detail_label.linkActivated.connect(self._commit_detail_link)
-        head.addWidget(self.commit_detail_label, 1)
+        self.commit_detail_label.setWordWrap(True)
+        self.commit_detail_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        # 자식 커밋이 많거나 이메일이 길어도 패널 폭을 밀어내지 않게 스크롤 칸에 담는다
+        # (라벨을 바로 넣으면 그 글 길이가 패널의 최소 폭이 된다)
+        info = QScrollArea()
+        info.setFrameShape(QFrame.NoFrame)
+        info.setWidgetResizable(True)
+        info.setWidget(self.commit_detail_label)
+        info.setMinimumHeight(info.fontMetrics().lineSpacing() * 7)   # 다섯 항목이 스크롤 없이 보이는 높이
+        head.addWidget(info, 1)
         detail_v.addLayout(head)
         self.commit_message_view = QTextBrowser()
         self.commit_message_view.setOpenLinks(False)
@@ -2475,6 +2484,12 @@ class MainWindow(QMainWindow):
             state = self.settings.value(f"layout/{key}")
             if state:
                 widget.restoreState(state)
+            if isinstance(widget, QSplitter):
+                # 끌어도 패널이 통째로 사라지지 않게 한다. 저장된 상태에 접힘 허용 여부와
+                # 폭 0 이 같이 들어 있으므로 복원한 뒤에 덮어쓴다.
+                widget.setChildrenCollapsible(False)
+                if 0 in widget.sizes():
+                    widget.setSizes([max(s, 250) for s in widget.sizes()])
 
     def _save_layout(self):
         for key, widget in self._layout_widgets().items():
