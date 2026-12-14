@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
 from . import __version__, i18n, splash
 from .i18n import tr
 from . import theme
-from .gitclient import Cancelled, Commit, GitClient, GitError
+from .gitclient import (Cancelled, Commit, GitClient, GitError,
+                        read_text_file, save_text_file)
 from .models import FileChangeModel, LogModel, mark_branch
 from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictResolveDialog,
                       DiffPanel, GitignoreDialog, GraphDelegate, InteractiveRebaseDialog,
@@ -463,8 +464,8 @@ class MainWindow(QMainWindow):
         self._act(m_tools, tr("탐색기에서 열기"), self._open_in_explorer)
         self._act(m_tools, tr("여기서 터미널 열기"), self._open_terminal)
         m_tools.addSeparator()
-        self._act(m_tools, tr("저장소 최적화(gc)"), lambda: self._run_report(tr("저장소 최적화(gc)"), self.client.gc))
-        self._act(m_tools, tr("저장소 무결성 검사(fsck)"), lambda: self._run_report(tr("저장소 무결성 검사(fsck)"), self.client.fsck))
+        self._act(m_tools, tr("저장소 최적화(gc)"), lambda: self.client and self._run_report(tr("저장소 최적화(gc)"), self.client.gc))
+        self._act(m_tools, tr("저장소 무결성 검사(fsck)"), lambda: self.client and self._run_report(tr("저장소 무결성 검사(fsck)"), self.client.fsck))
 
         m_view = self.menuBar().addMenu(tr("보기"))
         self._act(m_view, "Reflog", self._show_reflog)
@@ -767,15 +768,9 @@ class MainWindow(QMainWindow):
         if not self.client and scope == "local":
             return
         path = (self.client or GitClient(os.getcwd())).config_path(scope)
-        text = ""
-        if os.path.exists(path):
-            with open(path, encoding="utf-8", errors="replace") as f:
-                text = f.read()
-        dlg = GitignoreDialog(self, text, tr(f"Git 설정 편집 — {path}"))
+        dlg = GitignoreDialog(self, read_text_file(path), tr(f"Git 설정 편집 — {path}"))
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(dlg.text())
-            self.refresh()
+            self._save_file(path, dlg.text())
 
     def open_repo(self, path: str, silent=False, reorder: bool = True, remember: bool = True):
         if not os.path.isdir(path):
@@ -1224,9 +1219,10 @@ class MainWindow(QMainWindow):
                 log_error = str(e)
         on_step(4, total, tr("진행 중인 작업 확인 중"))
         op = client.current_operation()
+        subs, worktrees = client.submodules(), client.worktree_list()   # 화면 스레드에서 git 을 부르지 않게 여기서 읽는다
         changed = st.unstaged or st.staged or st.conflicts
         return {"st": st, "refs": refs, "stashes": stashes, "commits": commits, "op": op, "head": head,
-                "log_error": log_error}
+                "log_error": log_error, "submodules": subs, "worktrees": worktrees}
 
     def _apply_refresh(self, data: dict):
         st, refs, stashes = data["st"], data["refs"], data["stashes"]
@@ -1260,7 +1256,7 @@ class MainWindow(QMainWindow):
         self._apply_highlight()
         self.log_view.graph_min = self.log_model.graph_width * GraphDelegate.COL_W + 300
         self.log_view.fit_message_column()
-        self._populate_tree(refs, stashes)
+        self._populate_tree(refs, stashes, data["submodules"], data["worktrees"])
         if commits:
             # 현재 위치(HEAD, 변경이 있으면 맨 위 '작업 트리' 행)를 골라 첫 줄에 오게 한다.
             # 브랜치가 많아 HEAD 가 한참 아래에 있어도 찾아 내려가지 않게.
@@ -1277,7 +1273,6 @@ class MainWindow(QMainWindow):
                     self.log_view.scrollTo(idx, QAbstractItemView.PositionAtTop)
             place()
             QTimer.singleShot(0, place)   # 화면 배치가 끝나기 전에는 어긋나므로 배치 뒤 한 번 더 맞춘다
-            self._log_selection()
         elif refs and any(not v for v in self._ref_filter.values()):
             self.statusBar().showMessage(
                 tr("브랜치 필터로 모든 커밋이 숨겨졌습니다 — 보기 메뉴의 '모든 브랜치 보기'를 확인하세요."), 8000)
@@ -1309,14 +1304,14 @@ class MainWindow(QMainWindow):
         self.resolve_btn.setVisible(bool(conflicts))
         self.op_continue_btn.setVisible(bool(op))
         self.op_abort_btn.setVisible(bool(op))
-        self.op_skip_btn.setVisible(op in ("rebase", "cherry-pick"))
+        self.op_skip_btn.setVisible(op in ("rebase", "cherry-pick", "revert"))
         self.op_banner.setVisible(bool(op or conflicts))
         self.op_bar.setVisible(bool(op or conflicts))
 
         if self.amend_cb.isChecked() and not self.commit_msg.toPlainText().strip():
             self.commit_msg.setPlainText(self.client.last_commit_message())
 
-    def _populate_tree(self, refs, stashes):
+    def _populate_tree(self, refs, stashes, subs=(), wts=()):
         # 체크박스를 눌러 다시 그려도 스크롤·접힘 상태·선택이 그대로여야 한다(맨 위로 튀지 않게).
         # 같은 저장소일 때만 복원한다(다른 저장소로 바뀌면 처음부터).
         repo_id = self.client.workdir if self.client else None
@@ -1359,14 +1354,12 @@ class MainWindow(QMainWindow):
                 it.setData(0, Qt.UserRole, ("stash", ref))
             extra = []
             # 서브모듈/워크트리는 있을 때만 묶음을 보인다(더블클릭 = 그 폴더를 저장소로 열기)
-            subs = self.client.submodules() if self.client else []
             if subs:
                 sub_root = QTreeWidgetItem(self.tree, [tr("서브모듈")])
                 extra.append(sub_root)
                 for path, state, sha in subs:
                     it = QTreeWidgetItem(sub_root, [f"{path}  [{state}, {sha}]"])
                     it.setData(0, Qt.UserRole, ("submodule", path))
-            wts = self.client.worktree_list() if self.client else []
             if len(wts) > 1:
                 wt_root = QTreeWidgetItem(self.tree, [tr("워크트리")])
                 extra.append(wt_root)
@@ -1505,7 +1498,9 @@ class MainWindow(QMainWindow):
         self._do(lambda: self.client.stage(paths))
 
     def unstage_selected(self):
-        paths = self.staged_model.paths(self._selected_rows(self.staged_view))
+        items = [self.staged_model.item_at(r) for r in self._selected_rows(self.staged_view)]
+        # 이름 바꾸기는 옛 이름까지 함께 내려야 삭제가 스테이지에 남지 않는다
+        paths = [p for fc in items if fc for p in (fc.path, fc.orig_path) if p]
         self._do(lambda: self.client.unstage(paths))
 
     def commit_selected(self, view=None):
@@ -1523,12 +1518,18 @@ class MainWindow(QMainWindow):
         if self._do(lambda: self.client.commit_paths(msg, paths), tr("커밋")):
             self.commit_msg.clear()
 
+    @staticmethod
+    def _names(paths) -> str:
+        """확인 창에 넣을 파일 목록. 많으면 앞의 20개만 보여 준다(창이 화면을 넘으면 버튼을 못 누른다)."""
+        more = len(paths) - 20
+        return "\n".join(paths[:20]) + ("\n" + tr(f"… 외 {more}개") if more > 0 else "")
+
     def discard_selected(self):
         paths = self.unstaged_model.paths(self._selected_rows(self.unstaged_view))
         if not paths:
             return
         if QMessageBox.question(self, tr("되돌리기"),
-                                tr("선택한 파일의 변경을 버립니다. 계속할까요?\n\n") + "\n".join(paths)
+                                tr("선택한 파일의 변경을 버립니다. 계속할까요?\n\n") + self._names(paths)
                                 ) != QMessageBox.Yes:
             return
         self._do(lambda: self.client.discard(paths))
@@ -1556,8 +1557,7 @@ class MainWindow(QMainWindow):
         versions = self.client.conflict_versions(path)
         full = os.path.join(self.client.workdir, path)
         try:
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
-                merged = f.read()
+            merged = read_text_file(full)
         except OSError as e:
             QMessageBox.critical(self, tr("오류"), str(e))
             return
@@ -1565,8 +1565,8 @@ class MainWindow(QMainWindow):
                                     versions["theirs"], merged, self.client.conflict_sides(path))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self.client.resolve_conflict(path, dlg.resolved_text())
-        self.refresh()
+        content = dlg.resolved_text()      # 창의 글은 화면 스레드에서 읽는다
+        self._do(lambda: self.client.resolve_conflict(path, content))
 
     def _resolve_binary(self, path):
         """바이너리는 합치거나 글로 고칠 수 없으므로 어느 쪽 파일을 쓸지만 고른다."""
@@ -1692,7 +1692,7 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self, tr("삭제"),
                                 tr("선택한 파일을 디스크에서 지웁니다. 되돌릴 수 없습니다. 계속할까요?\n\n") +
-                                "\n".join(paths)) != QMessageBox.Yes:
+                                self._names(paths)) != QMessageBox.Yes:
             return
         self._do(lambda: self.client.delete_files(paths), tr("삭제"))
 
@@ -1902,15 +1902,16 @@ class MainWindow(QMainWindow):
         if not self.client:
             return
         path = os.path.join(self.client.workdir, ".gitignore")
-        text = ""
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-        dlg = GitignoreDialog(self, text)
+        dlg = GitignoreDialog(self, read_text_file(path))
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(dlg.text())
-            self.refresh()
+            self._save_file(path, dlg.text())
+
+    def _save_file(self, path: str, content: str):
+        try:
+            save_text_file(path, content)
+        except (GitError, OSError) as e:
+            QMessageBox.critical(self, tr("오류"), str(e))
+        self.refresh()
 
     # ------------------------------------------------------------- stash
     def stash_save(self):
@@ -2200,7 +2201,7 @@ class MainWindow(QMainWindow):
         if not paths:
             return
         if QMessageBox.question(self, tr("추적 중지"), tr("다음 파일을 git 추적에서 뺍니다(디스크 파일은 남음):\n")
-                                + "\n".join(paths)) == QMessageBox.Yes:
+                                + self._names(paths)) == QMessageBox.Yes:
             self._do(lambda: self.client.untrack(paths))
 
     def _clean_untracked(self):

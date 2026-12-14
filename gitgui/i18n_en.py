@@ -2,6 +2,15 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "GitGui 첫 설정": "GitGui first-time setup",
+    "화면 테마": "Theme",
+    "라이트 모드": "Light mode",
+    "다크 모드": "Dark mode",
+    "나중에 메뉴의 '보기'(테마)와 '언어'에서 바꿀 수 있습니다.": "You can change these later from the View (theme) and Language menus.",
+    "시작하기": "Start",
+    "이 파일의 인코딩({})으로 저장할 수 없는 글자가 있습니다: {}": "Some characters cannot be saved in this file's encoding ({}): {}",
+    "안에 다른 git 저장소가 있어 지우지 않았습니다: {}": "Not deleted because it contains another git repository: {}",
+    "… 외 {}개": "… and {} more",
     "심볼릭 링크가 가리키는 곳이 없습니다:\n{}\ngitgui.sh 로 실행 중이면 그 폴더를 GITGUI_BINDS 에 넣고 다시 실행하세요.":
         "The symbolic link points to a missing place:\n{}\nIf you run through gitgui.sh, add that folder to GITGUI_BINDS and start again.",
     "신뢰하지 않는 저장소": "Untrusted repository",

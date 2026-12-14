@@ -9,7 +9,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
-from . import crashlog, splash, theme
+from . import crashlog, firstrun, splash, theme
 from .i18n import tr
 
 
@@ -25,7 +25,9 @@ def main(argv=None):
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("gitgui.GitGui")
     app.setWindowIcon(QIcon(splash.ICON_PATH))
 
-    theme.apply(QSettings("gitgui", "GitGui").value("theme", "light"))   # 시작 화면도 고른 테마로
+    settings = QSettings("gitgui", "GitGui")
+    firstrun.run_if_needed(settings)                  # 첫 실행이면 테마·언어를 먼저 고른다
+    theme.apply(settings.value("theme", "light"))     # 시작 화면도 고른 테마로
     splash.show()
     splash.stage(10, tr("프로그램 불러오는 중"))
     from .mainwindow import MainWindow   # 시작 화면을 먼저 띄운 뒤 불러온다
