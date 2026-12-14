@@ -592,13 +592,14 @@ class MainWindow(QMainWindow):
                                              self.settings.value("last_repo", os.getcwd()))
         if not d:
             return
-        if not GitClient.find_repo(d):
-            if (os.path.exists(os.path.join(d, ".git")) or GitClient.inside_git_dir(d)
-                    or GitClient.untrusted_dir(GitClient.repo_error(d))):   # 저장소인데 git 이 거부함 — 새로 만들면 안 된다
-                self.open_repo(d)                           # git 의 오류 내용을 보여 준다
-                return
-            if self._search_repos(d):                       # 상위 폴더를 고른 경우
-                return
+        top = GitClient.find_repo(d)
+        if not top and (os.path.exists(os.path.join(d, ".git")) or GitClient.inside_git_dir(d)
+                        or GitClient.untrusted_dir(GitClient.repo_error(d))):   # 저장소인데 git 이 거부함 — 새로 만들면 안 된다
+            self.open_repo(d)                           # git 의 오류 내용을 보여 준다
+            return
+        if self._search_repos(d):                       # 고른 폴더와 그 안쪽의 저장소를 모두 찾아 등록하고 연다
+            return
+        if not top:
             if QMessageBox.question(self, tr("새 저장소"),
                                     tr(f"Git 저장소가 아닙니다:\n{d}\n\n여기에 새 저장소를 만들까요(git init)?")
                                     ) != QMessageBox.Yes:
@@ -616,15 +617,15 @@ class MainWindow(QMainWindow):
             return
         url, dest = dlg.url_edit.text().strip(), dlg.dest()
         self._set("clone_dir", dlg.dir_edit.text().strip())
-        if os.path.exists(dest) and os.listdir(dest):
+        if os.path.exists(dest) and (not os.path.isdir(dest) or os.listdir(dest)):
             QMessageBox.warning(self, tr("클론"), tr(f"이미 비어 있지 않은 폴더입니다:\n{dest}"))
             return
         self._async(lambda on_progress=None: GitClient.clone(url, dest, on_progress=on_progress),
                     tr("클론"), on_ok=lambda: self.open_repo(dest))
 
     def _search_repos(self, root: str = "") -> bool:
-        """root(없으면 고르게 함) 아래의 저장소를 찾아 목록에 넣는다. root 를 받은 경우(열기 버튼)는 하나를 연다.
-        반환값: 찾았거나 사용자가 멈췄는지(False 면 아래에 저장소가 없다)."""
+        """root(없으면 고르게 함)와 그 안쪽의 저장소를 모두 찾아 목록에 넣는다. root 를 받은 경우(열기 버튼)는
+        모두 등록한 뒤 하나를 연다. 반환값: 여기서 처리를 마쳤는지(False 면 저장소가 하나도 없다)."""
         opening = bool(root)
         root = root or QFileDialog.getExistingDirectory(self, tr("저장소를 찾을 상위 폴더"), os.path.expanduser("~"))
         if not root:
@@ -633,33 +634,41 @@ class MainWindow(QMainWindow):
         ok, found = run_blocking(
             self, lambda on_step, is_cancelled: GitClient.find_repos(
                 root, on_step=on_step, is_cancelled=is_cancelled),
-            tr("저장소 찾기"), delay_ms=0, cancelable=True, use_step=True)
+            tr("저장소 찾기"), delay_ms=300 if opening else 0, cancelable=True, use_step=True)
         if not ok:
             if found != str(Cancelled()):
                 QMessageBox.critical(self, tr("저장소 찾기 실패"), found)
+            if opening and GitClient.find_repo(root):    # 찾기만 멈춘 것이니 고른 저장소는 연다
+                self.open_repo(root)
             return True
         if opening and not found:
             return False
-        if opening:
-            path = found[0] if len(found) == 1 else self._pick(tr("저장소 열기"), tr("열 저장소:"), found)
-            if path:
-                self.open_repo(path)
-            return True
         known = {self._pkey(p) for p in self._recent_repos()} | \
             {self._pkey(q) for ps in self._repo_groups().values() for q in ps}
         new = [p for p in found if self._pkey(p) not in known]
+        if opening:
+            if new:
+                self._register_repos(new)
+            path = next((p for p in found if self._pkey(p) == self._pkey(root)), None) \
+                or (found[0] if len(found) == 1 else self._pick(tr("저장소 열기"), tr("열 저장소:"), found))
+            if path:
+                self.open_repo(path)
+            return True
         if not new:
             QMessageBox.information(self, tr("저장소 찾기"), tr("새로 추가할 저장소를 찾지 못했습니다."))
             return True
         dlg = CheckListDialog(self, tr("저장소 찾기"), tr(f"{root} 아래에서 찾은 저장소({len(new)}개) — 목록에 추가할 것:"), new)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return True
-        recents = dlg.checked_items() + self._recent_repos()
-        self._set("recent_repos", recents[:max(self.MAX_RECENT, len(dlg.checked_items()))])
+        self._register_repos(dlg.checked_items())
+        return True
+
+    def _register_repos(self, paths):
+        """찾은 저장소를 목록에 모두 넣는다(개수 제한으로 빠뜨리지 않는다)."""
+        self._set("recent_repos", list(paths) + self._recent_repos())
         # 새로 등록한 저장소만 상태를 읽는다 — "3/12  저장소이름" 진행 팝업이 뜬다.
         self._populate_repo_list(self._recent_repos(), current=self.client.workdir if self.client else "",
                                  use_cache=True)
-        return True
 
     def _clear_views(self):
         """저장소 내용을 보여 주는 칸을 모두 비운다."""
@@ -792,7 +801,7 @@ class MainWindow(QMainWindow):
             return
         if not top:
             if not silent:
-                self._explain_open_failure(path, reorder=reorder, remember=remember)
+                self._explain_open_failure(path)
             return
         if self.client and self._pkey(self.client.workdir) != self._pkey(top):
             self._clear_views()   # 새 저장소를 읽지 못해도 앞 저장소의 내용이 남아 있지 않게
@@ -810,27 +819,9 @@ class MainWindow(QMainWindow):
             self._remember_repo(path if not reorder else top, reorder=reorder)
         self.refresh()
 
-    def _explain_open_failure(self, path: str, **open_args):
-        """저장소를 열지 못한 이유를 보여 준다. 소유자가 달라 거부된 것이면 신뢰 목록에 넣을지 묻는다."""
-        error = GitClient.repo_error(path)
-        directory = GitClient.untrusted_dir(error)
-        if not directory:
-            QMessageBox.warning(self, tr("저장소 아님"), tr(f"Git 저장소가 아닙니다:\n{path}") + "\n\n" + error)
-            return
-        if QMessageBox.question(
-                self, tr("신뢰하지 않는 저장소"),
-                tr(f"폴더 소유자가 달라 git 이 열기를 거부했습니다:\n{directory}\n\n"
-                   "이 폴더를 git 신뢰 목록(safe.directory)에 추가하고 열까요?")) != QMessageBox.Yes:
-            return
-        try:
-            GitClient.trust_dir(directory)
-        except GitError as e:
-            QMessageBox.critical(self, tr("git 오류"), str(e))
-            return
-        if GitClient.find_repo(path):
-            self.open_repo(path, **open_args)
-        else:
-            QMessageBox.warning(self, tr("저장소 아님"), GitClient.repo_error(path))
+    def _explain_open_failure(self, path: str):
+        """저장소를 열지 못한 이유를 git 이 낸 오류 그대로 보여 준다."""
+        QMessageBox.warning(self, tr("저장소 아님"), tr(f"Git 저장소가 아닙니다:\n{path}") + "\n\n" + GitClient.repo_error(path))
 
     def _remember_repo(self, path: str, reorder: bool = True):
         """최근 연 저장소 목록에 추가하고 좌측 목록을 다시 그린다.
@@ -850,7 +841,7 @@ class MainWindow(QMainWindow):
         if reorder or not already_listed:
             recents = [r for r in recents if self._pkey(r) != norm]
             recents.insert(0, path)
-        recents = recents[:self.MAX_RECENT]
+        recents = recents[:max(self.MAX_RECENT, len(recents) - 1)]   # 한꺼번에 등록한 목록은 줄이지 않는다
         self._set("recent_repos", recents)
         self._populate_repo_list(recents, current=path, use_cache=True)   # 새로 넣은 것만 읽는다
 
@@ -1710,7 +1701,11 @@ class MainWindow(QMainWindow):
             menu.addAction(label, lambda *_, pats=pats: self._ignore(pats))
 
     def _ignore(self, patterns):
-        added = self.client.ignore(patterns)
+        try:
+            added = self.client.ignore(patterns)
+        except (GitError, OSError) as e:
+            QMessageBox.critical(self, tr("오류"), str(e))
+            return
         self.statusBar().showMessage(
             tr(f".gitignore 에 추가: {', '.join(added)}") if added else tr("이미 .gitignore 에 있습니다"), 5000)
         self.refresh()
@@ -1846,16 +1841,20 @@ class MainWindow(QMainWindow):
             return
         st = self.client.status()
         if not st.upstream:
+            if st.branch == "(detached)":
+                QMessageBox.information(self, "Push", tr("분리된 HEAD 는 Push 할 수 없습니다. 브랜치를 만든 뒤 Push 하세요."))
+                return
+            remote = self.client.default_remote()
             name, ok = QInputDialog.getText(self, "Push",
                                             tr("업스트림이 없습니다. 푸시할 원격 브랜치 이름:"),
                                             text=st.branch)
             if not ok or not name:
                 return
             if QMessageBox.question(
-                    self, "Push", tr(f"정말 Push 하시겠습니까?\n({st.branch} → origin/{name})")) != QMessageBox.Yes:
+                    self, "Push", tr(f"정말 Push 하시겠습니까?\n({st.branch} → {remote}/{name})")) != QMessageBox.Yes:
                 return
             self._async(lambda on_progress=None:
-                        self.client.push(set_upstream_branch=name, on_progress=on_progress), "Push")
+                        self.client.push(set_upstream_branch=name, remote=remote, on_progress=on_progress), "Push")
         else:
             if QMessageBox.question(
                     self, "Push", tr(f"정말 Push 하시겠습니까?\n({st.branch})")) != QMessageBox.Yes:
@@ -2018,7 +2017,7 @@ class MainWindow(QMainWindow):
                 menu.addSeparator()
                 menu.addAction(tr("원격 브랜치 삭제…"), lambda: self._delete_branch(r.name, "remote"))
             if r.kind == "tag":
-                menu.addAction(tr("체크아웃(detached)"), lambda: self._do(lambda: self.client.checkout(r.name)))
+                menu.addAction(tr("체크아웃(detached)"), lambda: self._do(lambda: self.client.checkout(r.full)))
         elif kind == "stash":
             menu.addAction(tr("적용(apply)"), lambda: self._stash_action("apply", payload))
             menu.addAction(tr("적용 후 삭제(pop)"), lambda: self._stash_action("pop", payload))
@@ -2172,8 +2171,11 @@ class MainWindow(QMainWindow):
                 self._do(lambda: self.client.delete_tag(name))
 
     def _push_tags(self):
-        if self.client and QMessageBox.question(self, tr("태그 Push"), tr("모든 태그를 origin 에 Push 할까요?")) == QMessageBox.Yes:
-            self._async(lambda on_progress=None: self.client.push_tags(on_progress=on_progress), tr("태그 Push"))
+        if not self.client:
+            return
+        remote = self.client.default_remote()
+        if QMessageBox.question(self, tr("태그 Push"), tr(f"모든 태그를 {remote} 에 Push 할까요?")) == QMessageBox.Yes:
+            self._async(lambda on_progress=None: self.client.push_tags(remote, on_progress=on_progress), tr("태그 Push"))
 
     def _delete_remote_branch(self):
         if not self.client:
@@ -2194,7 +2196,7 @@ class MainWindow(QMainWindow):
         text, ok = QInputDialog.getMultiLineText(self, tr(".gitignore에 추가"),
                                                  tr("추가할 패턴(한 줄에 하나):"), "\n".join(paths))
         if ok and text.strip():
-            self._do(lambda: self.client.add_to_gitignore(text.splitlines()))
+            self._ignore([line.strip() for line in text.splitlines() if line.strip()])
 
     def _untrack_selected(self):
         paths = self._selected_worktree_paths() if self.client else []
@@ -2587,8 +2589,7 @@ class MainWindow(QMainWindow):
         if not todo.strip():
             QMessageBox.information(self, tr("안내"), tr("모든 커밋을 삭제하면 리베이스할 내용이 없습니다."))
             return
-        self.client.rebase_interactive(base_hash, todo)
-        self.refresh()
+        self._do(lambda: self.client.rebase_interactive(base_hash, todo), tr("인터랙티브 리베이스"))
 
     def _reset_to(self, rev, mode):
         warn = tr("\n\n작업트리 변경이 모두 사라집니다!") if mode == "--hard" else ""

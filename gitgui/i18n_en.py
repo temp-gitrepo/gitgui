@@ -2,6 +2,8 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "분리된 HEAD 는 Push 할 수 없습니다. 브랜치를 만든 뒤 Push 하세요.": "Cannot push a detached HEAD. Create a branch first, then push.",
+    "모든 태그를 {} 에 Push 할까요?": "Push all tags to {}?",
     "GitGui 첫 설정": "GitGui first-time setup",
     "화면 테마": "Theme",
     "라이트 모드": "Light mode",
@@ -13,9 +15,6 @@ EN = {
     "… 외 {}개": "… and {} more",
     "심볼릭 링크가 가리키는 곳이 없습니다:\n{}\ngitgui.sh 로 실행 중이면 그 폴더를 GITGUI_BINDS 에 넣고 다시 실행하세요.":
         "The symbolic link points to a missing place:\n{}\nIf you run through gitgui.sh, add that folder to GITGUI_BINDS and start again.",
-    "신뢰하지 않는 저장소": "Untrusted repository",
-    "폴더 소유자가 달라 git 이 열기를 거부했습니다:\n{}\n\n이 폴더를 git 신뢰 목록(safe.directory)에 추가하고 열까요?":
-        "Git refused to open this folder because another user owns it:\n{}\n\nAdd it to git's trusted list (safe.directory) and open it?",
     "커밋 기록을 읽지 못했습니다.": "Could not read the commit history.",
     "현재 브랜치 '{}' 의 파일": "File from current branch '{}'",
     "'{}' 의 파일 (올라탈 대상)": "File from '{}' (rebase target)",
@@ -285,7 +284,6 @@ EN = {
     '삭제할 태그(로컬):': 'Tag to delete (local):',
     "태그 '{}' 을(를) 삭제할까요?": "Delete tag '{}'?",
     '태그 Push': 'Push tags',
-    '모든 태그를 origin 에 Push 할까요?': 'Push all tags to origin?',
     '삭제할 원격 브랜치:': 'Remote branch to delete:',
     '.gitignore에 추가': 'Add to .gitignore',
     '추가할 패턴(한 줄에 하나):': 'Patterns to add (one per line):',
