@@ -11,6 +11,7 @@ import shutil
 import sys
 
 import PyInstaller.__main__
+from PyInstaller.building import build_main
 
 # 아나콘다 환경을 활성화하지 않고 실행하면 ffi.dll 같은 DLL 을 못 찾아 exe 가 시작하자마자 죽는다.
 _dll_dir = os.path.join(sys.prefix, "Library", "bin")
@@ -33,6 +34,18 @@ with open(_version_file, "w", encoding="utf-8") as f:
     f.write("VSVersionInfo(ffi=FixedFileInfo(filevers=%r, prodvers=%r), kids=["
             "StringFileInfo([StringTable('040904B0', [%s])]), VarFileInfo([VarStruct('Translation', [1033, 1200])])])"
             % (_num, _num, ", ".join("StringStruct(%r, %r)" % kv for kv in _strings.items())))
+
+# exe 맨 바깥의 MSVCP140.dll 은 뺀다. 끼어든 보안 프로그램 DLL 이 이것을 잡고 있으면 끌 때
+# "Failed to remove temporary directory" 경고가 뜬다. Qt 는 PySide6·shiboken6 폴더의 것을 쓴다.
+_assemble = build_main.Analysis.assemble
+
+
+def _assemble_without_root_msvcp(self):
+    _assemble(self)
+    self.binaries[:] = [b for b in self.binaries if b[0].lower() != "msvcp140.dll"]
+
+
+build_main.Analysis.assemble = _assemble_without_root_msvcp
 
 PyInstaller.__main__.run([
     "--version-file", _version_file,
