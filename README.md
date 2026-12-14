@@ -46,6 +46,19 @@ python run.py [저장소_경로]
 - 앱 안의 git 은 20.04 의 git 2.25 이다(14.04 의 1.9.1 이 아님).
 - 도구 메뉴의 "탐색기에서 열기"는 기본 파일 관리자로, "터미널 열기"는 설치된 터미널 프로그램으로 열린다(없으면 안내 창).
 
+**우분투 14.04 — deb 파일 하나로 설치** (chroot 방식과 다른 방법. 실행에 sudo 가 필요 없다)
+
+```bash
+sudo dpkg -i gitgui_1.0_amd64.deb   # 설치
+gitgui [저장소_경로]                 # 실행 (메뉴의 GitGui 아이콘도 된다)
+sudo dpkg -r gitgui                 # 삭제
+```
+
+- 다른 패키지를 설치하거나 업그레이드하지 않는다. python·Qt·git·C 라이브러리·글꼴(20.04 것)을 `/opt/gitgui` 안에 담는다. 64비트(amd64)용이다.
+- git 은 담아 간 2.25 를 쓰고, ssh·인증서·설정(`~/.gitconfig`)은 14.04 의 것을 쓴다.
+- 만들기: 우분투 또는 WSL 에서 `sudo bash tools/build_deb.sh` → `dist/gitgui_<버전>_amd64.deb`.
+- 깨끗한 14.04 chroot(커널은 WSL 의 것)에서 설치·실행·git 동작을 확인했다. 14.04 실기에서는 아직 시험하지 못했다.
+
 ## 언어 (English / 한국어)
 
 - **처음 실행하면 영어**로 뜬다. 메뉴 막대 맨 오른쪽 **Language(언어)** 메뉴에서 English / 한국어를 고른다.
