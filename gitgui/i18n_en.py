@@ -2,6 +2,8 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "체크아웃은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.":
+        "Checkout finished, but restoring your uncommitted changes failed.\nFix the files with conflict markers. Your original changes are kept in the stash list.",
     "리베이스 — 내 커밋을 원격 커밋 뒤에 다시 쌓기": "Rebase — replay my commits on top of the remote ones",
     "머지 — 원격 변경을 합치기(갈라졌으면 머지 커밋)": "Merge — combine remote changes (merge commit if diverged)",
     "fast-forward only — 갈라졌으면 받지 않고 멈추기": "Fast-forward only — stop if the branches have diverged",

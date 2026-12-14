@@ -712,14 +712,41 @@ class GitClient:
         return self._run("log", "-1", "--pretty=%B", rev, "--", check=False).rstrip("\n")
 
     # ------------------------------------------------------------ branches
+    def _checkout_keeping_changes(self, *args):
+        """체크아웃한다. 커밋하지 않은 변경 때문에 거부되면 보관 → 체크아웃 → 되돌리기."""
+        try:
+            return self._run("checkout", *args)
+        except GitError as refused:
+            top = lambda: self._run("rev-parse", "-q", "--verify", "refs/stash", check=False).strip()
+            before = top()
+            self._run("stash", "push", "-u", "-m", "checkout autostash", check=False)
+            if top() == before:             # 보관할 것이 없었다. 남의 stash 를 꺼내면 안 된다
+                raise refused
+            try:
+                out = self._run("checkout", *args)
+            except GitError:
+                self._run("stash", "pop", "--index", check=False)
+                raise
+        try:
+            try:
+                self._run("stash", "pop", "--index")
+            except GitError:                # 스테이지 상태까지는 못 살리는 경우
+                if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip():
+                    raise
+                self._run("stash", "pop")
+        except GitError as e:
+            raise GitError(["stash", "pop"], 1, "", tr("체크아웃은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n"
+                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.") + "\n\n" + str(e))
+        return out
+
     def checkout(self, name: str):
-        return self._run("checkout", name)
+        return self._checkout_keeping_changes(name)
 
     def checkout_new(self, name: str, start_point: str = None):
-        args = ["checkout", "-b", name]
+        args = ["-b", name]
         if start_point:
             args.append(start_point)
-        return self._run(*args)
+        return self._checkout_keeping_changes(*args)
 
     def create_branch(self, name: str, start_point: str = "HEAD"):
         return self._run("branch", name, start_point)
