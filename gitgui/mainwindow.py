@@ -400,8 +400,7 @@ class MainWindow(QMainWindow):
 
         m_remote = self.menuBar().addMenu(tr("원격"))
         self._act(m_remote, "Fetch", self.do_fetch)
-        self._act(m_remote, "Pull", self.do_pull)
-        self._act(m_remote, "Pull (rebase)", lambda: self.do_pull(rebase=True))
+        self._act(m_remote, "Pull…", self.do_pull)
         self._act(m_remote, "Push", self.do_push)
         self._act(m_remote, tr("Sync (Pull 후 Push)"), self.do_sync)
         self._act(m_remote, tr("강제 Push(--force-with-lease)…"), self.do_force_push)
@@ -498,8 +497,9 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         self._act(tb, "Fetch", self.do_fetch, icon="fetch")
         self._act(tb, "Pull", self.do_pull, icon="pull", menu=[
-            ("Pull (merge)", self.do_pull),
-            ("Pull (rebase)", lambda: self.do_pull(rebase=True)),
+            ("Pull (merge)", lambda: self.do_pull("merge")),
+            ("Pull (rebase)", lambda: self.do_pull("rebase")),
+            ("Pull (fast-forward only)", lambda: self.do_pull("ff")),
             (tr("Fetch 만"), self.do_fetch)])
         self._act(tb, "Sync", self.do_sync, icon="sync")
         self._act(tb, "Push", self.do_push, icon="push", menu=[
@@ -1693,13 +1693,27 @@ class MainWindow(QMainWindow):
         if self.client:
             self._async(lambda on_progress=None: self.client.fetch(on_progress=on_progress), "Fetch")
 
-    def do_pull(self, rebase=False):
+    def do_pull(self, mode=""):
+        """mode 가 없으면(Pull 버튼) 방식을 고르게 하고, 있으면(펼침 메뉴) 확인만 받는다."""
         if not self.client:
             return
-        if QMessageBox.question(self, "Pull", tr("정말 Pull 하시겠습니까?")) != QMessageBox.Yes:
+        if mode not in self.client.PULL_MODES:      # 버튼의 triggered 신호가 넘기는 False 도 여기로
+            modes = list(self.client.PULL_MODES)
+            labels = [tr("리베이스 — 내 커밋을 원격 커밋 뒤에 다시 쌓기"),
+                      tr("머지 — 원격 변경을 합치기(갈라졌으면 머지 커밋)"),
+                      tr("fast-forward only — 갈라졌으면 받지 않고 멈추기")]
+            last = self.settings.value("pull_mode", "")
+            if last not in modes:                   # 처음에는 git 설정을 따른다
+                last = "rebase" if self.client.pull_rebases() else "merge"
+            choice, ok = QInputDialog.getItem(self, "Pull", tr("Pull 방식:"), labels, modes.index(last), False)
+            if not ok:
+                return
+            mode = modes[labels.index(choice)]
+            self.settings.setValue("pull_mode", mode)
+        elif QMessageBox.question(self, "Pull", tr("정말 Pull 하시겠습니까?")) != QMessageBox.Yes:
             return
         self._async(lambda on_progress=None:
-                    self.client.pull(rebase=rebase, on_progress=on_progress), "Pull")
+                    self.client.pull(mode, on_progress=on_progress), "Pull")
 
     def do_push(self):
         if not self.client:
