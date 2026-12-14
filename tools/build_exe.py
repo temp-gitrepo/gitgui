@@ -3,8 +3,8 @@
 
     python tools/build_exe.py
 
-결과: dist/GitGui/GitGui.exe. 폴더(dist/GitGui) 를 통째로 옮겨서 쓴다. 쓰는 PC 에도 git 은 있어야 한다.
-한 파일(--onefile)로 만들지 않는 이유: 실행할 때마다 압축을 풀어 시작이 느리고, 다시 시작 기능에 처리가 더 필요하다.
+결과: dist/GitGui.exe 파일 하나. 이 파일만 옮겨서 쓴다. 쓰는 PC 에도 git 은 있어야 한다.
+실행할 때마다 임시 폴더에 압축을 풀기 때문에 폴더 방식보다 시작이 조금 느리다.
 """
 import os
 import shutil
@@ -38,19 +38,21 @@ PyInstaller.__main__.run([
     "--version-file", _version_file,
     os.path.join(ROOT, "run.py"),
     "--name", "GitGui",
+    "--onefile",                                    # exe 하나로 (딸린 _internal 폴더 없음)
     "--windowed",                                   # 검은 콘솔 창 없이
     "--noconfirm",
     "--icon", os.path.join(ASSETS, "icon.ico"),
     "--add-data", ASSETS + os.pathsep + "gitgui/assets",
+    # 함께 배포해야 하는 라이선스 문서도 exe 안에 넣는다
+    "--add-data", os.path.join(ROOT, "LICENSE") + os.pathsep + ".",
+    "--add-data", os.path.join(ROOT, "docs", "licenses") + os.pathsep + "licenses",
     "--distpath", os.path.join(ROOT, "dist"),
     "--workpath", os.path.join(ROOT, "build"),
     "--specpath", os.path.join(ROOT, "build"),
 ])
 
-# 배포할 때 함께 가야 하는 라이선스 문서
-_dist = os.path.join(ROOT, "dist", "GitGui")
-shutil.copy(os.path.join(ROOT, "LICENSE"), _dist)
-shutil.copytree(os.path.join(ROOT, "docs", "licenses"), os.path.join(_dist, "licenses"), dirs_exist_ok=True)
+# 예전 폴더 방식의 결과(dist/GitGui)가 남아 있으면 헷갈리므로 지운다
+shutil.rmtree(os.path.join(ROOT, "dist", "GitGui"), ignore_errors=True)
 
 # build 는 빌드 중간 파일(여기의 exe 는 실행되지 않는다). 성공하면 지우고, 실패하면 위에서 멈춰 원인 확인용으로 남는다.
 shutil.rmtree(os.path.join(ROOT, "build"), ignore_errors=True)

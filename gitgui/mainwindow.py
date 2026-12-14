@@ -94,7 +94,9 @@ class MainWindow(QMainWindow):
             return
         import subprocess
         # exe 로 빌드하면 argv[0] 이 실행 파일 자신이라 인자로 다시 넘기지 않는다.
-        subprocess.Popen([sys.executable] + sys.argv[1 if getattr(sys, "frozen", False) else 0:])
+        # 파일 하나짜리 exe 는 압축을 푼 임시 폴더를 자식이 물려받으면 안 된다(지금 프로세스가 끝나며 지운다).
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        subprocess.Popen([sys.executable] + sys.argv[1 if getattr(sys, "frozen", False) else 0:], env=env)
         QApplication.quit()
 
     # ---------------------------------------------------------------- theme

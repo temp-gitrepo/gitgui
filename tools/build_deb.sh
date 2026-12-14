@@ -52,6 +52,9 @@ echo "== 앱, python, git 복사"
 cp -r /src/gitgui /src/run.py "$APP/app/"
 cp -r /src/LICENSE /src/docs/licenses "$APP/"
 find "$APP/app" -name __pycache__ -prune -exec rm -rf {} +
+# 원본 .py 는 담지 않는다. 주석·설명 문자열을 뺀 .pyc 만 남긴다(-OO).
+python3 -OO -m compileall -q -b -d "$PREFIX/app" "$APP/app"
+find "$APP/app" -name '*.py' -delete
 cp /usr/bin/python3.8 /usr/bin/git "$APP/usr/bin/"
 cp -a /usr/lib/python3.8 "$APP/usr/lib/"
 rm -rf "$APP"/usr/lib/python3.8/{test,config-3.8-*,tkinter,idlelib,ensurepip,lib2to3,pydoc_data}
@@ -144,7 +147,7 @@ export GIT_EXEC_PATH="\$P/usr/lib/git-core" GIT_TEMPLATE_DIR="\$P/usr/share/git-
 export LC_ALL=C.UTF-8
 [ -n "\$GIT_SSL_CAINFO" ] || [ -e /etc/ssl/certs/ca-certificates.crt ] || export GIT_SSL_CAINFO="\$P/ca.crt"
 export FONTCONFIG_FILE="\$P/fonts.conf" QT_XCB_GL_INTEGRATION=none
-exec "\$P/usr/bin/python3.8" -s "\$P/app/run.py" "\$@"
+exec "\$P/usr/bin/python3.8" -s "\$P/app/run.pyc" "\$@"
 EOF
 chmod 755 "$PKG/usr/bin/gitgui"
 cp "$APP/app/gitgui/assets/icon.png" "$PKG/usr/share/icons/hicolor/256x256/apps/gitgui.png"

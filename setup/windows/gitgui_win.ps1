@@ -216,7 +216,7 @@ function Build-Exe {
         if ($LASTEXITCODE) { Say "설치에 실패했습니다. 위 오류를 확인하세요." Red; return }
     }
 
-    $exe = Join-Path $Root "dist\GitGui\GitGui.exe"
+    $exe = Join-Path $Root "dist\GitGui.exe"
     if (@(Get-Process GitGui -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })) {
         Say "빌드한 GitGui.exe 가 실행 중입니다. 창을 닫고 다시 하세요." Yellow; return
     }
@@ -224,7 +224,7 @@ function Build-Exe {
     & $python (Join-Path $Root "tools\build_exe.py") | Out-Host
     if ($LASTEXITCODE -or -not (Test-Path $exe)) { Say "빌드에 실패했습니다. 위 오류를 확인하세요." Red; return }
     Say "`n빌드 완료: $exe" Green
-    Say "옮길 때는 dist\GitGui 폴더를 통째로 옮기세요."
+    Say "옮길 때는 이 exe 파일 하나만 옮기면 됩니다."
 }
 
 # ---------- 새 버전 배포 (setup\windows\release.bat) ----------
@@ -255,7 +255,7 @@ function Publish-Release {
     if ((Read-Host "$tag 를 GitHub 에 올려 공개합니다. 계속할까요? (y/N)") -ne "y") { Say "취소했습니다." Yellow; return }
 
     [IO.File]::WriteAllText($init, ($text -replace '__version__ = "[^"]+"', "__version__ = `"$ver`""), $utf8)
-    [IO.File]::WriteAllText($readme, ([IO.File]::ReadAllText($readme) -replace 'GitGui-v[\d.]+-windows\.zip', "GitGui-$tag-windows.zip"), $utf8)
+    [IO.File]::WriteAllText($readme, ([IO.File]::ReadAllText($readme) -replace 'GitGui-v[\d.]+-windows\.exe', "GitGui-$tag-windows.exe"), $utf8)
     & git add -- gitgui/__init__.py README.md
     if (@(& git diff --cached --name-only)) {
         & git commit -m "버전 $ver" | Out-Host

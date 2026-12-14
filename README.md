@@ -55,10 +55,11 @@ sudo dpkg -r gitgui                 # 삭제
 ```
 
 - 다른 패키지를 설치하거나 업그레이드하지 않는다. python·Qt·git·C 라이브러리·글꼴(20.04 것)을 `/opt/gitgui` 안에 담는다. 64비트(amd64)용이다.
+- 앱의 `.py` 원본은 담지 않고 컴파일한 `.pyc` 만 담는다.
 - git 은 담아 간 2.25 를 쓰고, ssh·인증서·설정(`~/.gitconfig`)은 14.04 의 것을 쓴다.
 - 만들기(윈도우): `setup\windows\build_deb.bat` 더블클릭 → `dist/gitgui_<버전>_amd64.deb`. WSL 우분투가 없으면 설치부터 한다(관리자 확인 창, 처음에는 재부팅이 필요할 수 있다).
 - 만들기(우분투): `sudo bash tools/build_deb.sh`.
-- 만들기(GitHub): `v` 태그를 올리면 Actions 가 윈도우 zip 과 함께 `.deb` 를 릴리즈에 올린다. 내 PC 에 WSL 이 없어도 된다.
+- 만들기(GitHub): `v` 태그를 올리면 Actions 가 윈도우 exe 와 함께 `.deb` 를 릴리즈에 올린다. 내 PC 에 WSL 이 없어도 된다.
 - 깨끗한 14.04 chroot(커널은 WSL 의 것)에서 설치·실행·git 동작을 확인했다. 14.04 실기에서는 아직 시험하지 못했다.
 
 ## 언어 (English / 한국어)
@@ -125,7 +126,7 @@ sudo dpkg -r gitgui                 # 삭제
 python tools/build_exe.py
 ```
 
-- 결과는 `dist/GitGui/GitGui.exe` 입니다. `dist/GitGui` 폴더를 통째로 옮겨서 씁니다(약 110MB).
+- 결과는 `dist/GitGui.exe` 파일 하나입니다(약 45MB). 이 파일만 옮겨서 씁니다. 실행할 때마다 압축을 풀어 시작이 몇 초 걸립니다.
 - 만드는 PC 에는 PySide6 와 PyInstaller 가 있어야 합니다. 쓰는 PC 에는 git 만 있으면 됩니다.
 - 코드를 고친 뒤에는 다시 만들어야 반영됩니다.
 
@@ -133,14 +134,14 @@ python tools/build_exe.py
 
 `setup\windows\release.bat` 을 더블클릭하고 새 버전(예: `1.1`)을 입력합니다. 먼저 바뀐 코드를 커밋해 두어야 합니다.
 
-1. 버전 파일과 README 의 zip 이름을 바꿔 커밋합니다.
+1. 버전 파일과 README 의 exe 이름을 바꿔 커밋합니다.
 2. `v1.1` 태그를 만들어 `master` 와 함께 푸시합니다.
-3. GitHub 가 exe 를 빌드해 Releases 에 zip 을 올립니다. 창에 진행 상태와 결과 주소가 나옵니다.
+3. GitHub 가 exe 를 빌드해 Releases 에 exe 를 올립니다. 창에 진행 상태와 결과 주소가 나옵니다.
 
 ## 내려받아 쓰기(윈도우)
 
-1. 이 저장소의 Releases 에서 `GitGui-v1.0-windows.zip` 을 받아 압축을 풉니다.
-2. `GitGui\GitGui.exe` 를 실행합니다. PC 에 git 이 설치돼 있어야 합니다.
+1. 이 저장소의 Releases 에서 `GitGui-v1.0-windows.exe` 를 받습니다. (v1.0 릴리즈는 zip 입니다. exe 하나짜리는 다음 버전부터입니다.)
+2. 받은 exe 를 실행합니다. PC 에 git 이 설치돼 있어야 합니다.
 3. 코드 서명이 없어 처음에 윈도우 경고가 뜰 수 있습니다. "추가 정보 → 실행"을 누릅니다.
 
 ## Code signing policy (코드 서명 정책)
