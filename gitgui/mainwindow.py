@@ -50,6 +50,7 @@ class MainWindow(QMainWindow):
         self._hl_ref, self._refs = "", []   # 강조 중인 브랜치(ref.full)와 마지막으로 읽은 ref 목록
         self._check_clicked = False
         self._current_commit: str | None = None   # 우측 파일 패널이 보여주는 커밋 해시
+        self._wt_diff = None   # 아래 패널에 보이는 작업 트리 파일 (목록, 경로)
         self._current_op: str = ""   # 진행 중인 merge/rebase/cherry-pick ("" 면 없음)
 
         self._apply_theme(self.settings.value("theme", "light"))
@@ -529,7 +530,7 @@ class MainWindow(QMainWindow):
 
     def _act(self, target, text, slot, shortcut=None, icon=None, menu=None):
         act = QAction(text, self)
-        act.triggered.connect(lambda _checked=False: slot())
+        act.triggered.connect(lambda _checked=False: self._repo_gone() or slot())
         if shortcut:
             act.setShortcut(QKeySequence(shortcut))
         if icon:
@@ -672,7 +673,7 @@ class MainWindow(QMainWindow):
 
     def _clear_views(self):
         """저장소 내용을 보여 주는 칸을 모두 비운다."""
-        self._current_commit = None
+        self._current_commit, self._wt_diff = None, None
         for m in (self.unstaged_model, self.staged_model, self.commit_files_model):
             m.set_items([])
         self.log_model.set_commits([])
@@ -701,6 +702,8 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         path, branch, start = dlg.values()
+        # 상대 경로는 git 처럼 저장소 폴더 기준이다. 그대로 두면 만든 뒤 열 때 앱의 실행 폴더에서 찾는다.
+        path = os.path.normpath(os.path.join(self.client.workdir, os.path.expanduser(path)))
         if self._do(lambda: self.client.worktree_add(path, branch, start)) and \
                 QMessageBox.question(self, tr("워크트리"), tr(f"만든 워크트리를 열까요?\n{path}")) == QMessageBox.Yes:
             self.open_repo(path)
@@ -720,6 +723,9 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, tr("워크트리 제거"),
                                 tr(f"워크트리 폴더를 삭제합니다(브랜치와 커밋은 남음):\n{path}")) != QMessageBox.Yes:
             return
+        if self._pkey(path) == self._pkey(self.client.workdir):
+            # 지우는 폴더 안에서 git 을 돌리면(윈도우) 파일만 지워지고 실패한다. 메인 작업 트리로 옮긴 뒤 지운다.
+            self.open_repo(self.client.worktree_list()[0][0])
         ok, err = run_blocking(self, lambda: self.client.worktree_remove(path), tr("워크트리 제거"))
         if not ok:
             if QMessageBox.warning(self, tr("워크트리 제거"),
@@ -1092,7 +1098,6 @@ class MainWindow(QMainWindow):
         color_key, tip, branch = status
         cur = self._pkey(self.client.workdir)
         self._repo_status_cache[os.path.normcase(self.client.workdir)] = status
-        self._save_status_cache()
         for i in range(self.repo_list.count()):
             it = self.repo_list.item(i)
             path = it.data(Qt.UserRole)
@@ -1101,6 +1106,9 @@ class MainWindow(QMainWindow):
                 it.setText(indent + self._repo_label(path, branch))
                 it.setIcon(self._dot_icon(theme.c(color_key)))
                 it.setToolTip(f"{path}\n{tip}")
+                # 목록의 경로가 링크면 저장 키가 다르다. 함께 고치지 않으면 다시 그릴 때 옛 상태가 나온다.
+                self._repo_status_cache[os.path.normcase(path)] = status
+        self._save_status_cache()
 
     @staticmethod
     def _status_dot_of(st) -> tuple:
@@ -1135,6 +1143,15 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: sb.setValue(pos))
 
     # ------------------------------------------------------------- refresh
+    def _repo_gone(self) -> bool:
+        """열어 둔 저장소 폴더가 밖에서 지워졌거나 옮겨졌으면 닫고 알린다."""
+        if not self.client or os.path.isdir(self.client.workdir):
+            return False
+        path = self.client.workdir
+        self._close_repo()
+        QMessageBox.warning(self, tr("폴더 없음"), tr(f"폴더를 찾을 수 없습니다:\n{path}"))
+        return True
+
     def refresh(self):
         """git 정보를 읽어 화면에 반영한다. 이미 새로고침 중이면 끝난 뒤 한 번 더 하도록 예약만 한다.
 
@@ -1142,6 +1159,8 @@ class MainWindow(QMainWindow):
         겹쳐 불리고 브랜치 트리(self.tree)를 도중에 지워 앱이 죽었다(우분투에서 확인)."""
         if getattr(self, "_refreshing", False):
             self._refresh_pending = True
+            return
+        if self._repo_gone():
             return
         self._refreshing = True
         try:
@@ -1299,8 +1318,24 @@ class MainWindow(QMainWindow):
         self.op_banner.setVisible(bool(op or conflicts))
         self.op_bar.setVisible(bool(op or conflicts))
 
+        self._restore_wt_diff()
+
         if self.amend_cb.isChecked() and not self.commit_msg.toPlainText().strip():
             self.commit_msg.setPlainText(self.client.last_commit_message())
+
+    def _restore_wt_diff(self):
+        """스테이지·헝크 적용·새로고침 뒤에 옛 내용(이미 처리한 헝크)이 남지 않게 다시 그린다."""
+        if not self._wt_diff:
+            return
+        view, path = self._wt_diff
+        model = view.model()
+        for row in range(model.rowCount()):
+            fc = model.item_at(row)
+            if fc and fc.path == path:
+                view.selectRow(row)     # 선택이 바뀌면서 diff 를 다시 읽는다
+                return
+        self._wt_diff = None            # 그 목록에서 사라졌다(전부 스테이지·커밋·되돌림)
+        self.diff_panel.show_text("")
 
     def _populate_tree(self, refs, stashes, subs=(), wts=()):
         # 체크박스를 눌러 다시 그려도 스크롤·접힘 상태·선택이 그대로여야 한다(맨 위로 튀지 않게).
@@ -1542,8 +1577,9 @@ class MainWindow(QMainWindow):
             self._resolve_conflict(paths[0])
 
     def _resolve_conflict(self, path):
-        if self.client.is_binary_file(path):
-            self._resolve_binary(path)
+        deleted = not {"2", "3"} <= self.client.conflict_stages(path)
+        if deleted or self.client.is_binary_file(path):   # 합쳐서 고칠 수 없으니 어느 쪽을 쓸지 고른다
+            self._choose_side(path, deleted)
             return
         versions = self.client.conflict_versions(path)
         full = os.path.join(self.client.workdir, path)
@@ -1559,13 +1595,17 @@ class MainWindow(QMainWindow):
         content = dlg.resolved_text()      # 창의 글은 화면 스레드에서 읽는다
         self._do(lambda: self.client.resolve_conflict(path, content))
 
-    def _resolve_binary(self, path):
-        """바이너리는 합치거나 글로 고칠 수 없으므로 어느 쪽 파일을 쓸지만 고른다."""
+    def _choose_side(self, path, deleted: bool):
+        """바이너리이거나 한쪽에서 지운 파일: 어느 쪽을 쓸지만 고른다(지운 쪽을 고르면 파일을 지운다)."""
         ours_name, theirs_name = self.client.conflict_sides(path)
+        stages = self.client.conflict_stages(path)
+        ours_name += "" if "2" in stages else tr(" — 지움")
+        theirs_name += "" if "3" in stages else tr(" — 지움")
         box = QMessageBox(self)
         box.setWindowTitle(tr("충돌 해결"))
         box.setIcon(QMessageBox.Question)
-        box.setText(tr(f"바이너리 파일입니다. 어느 쪽 파일을 쓸까요?\n{path}"))
+        box.setText(tr(f"한쪽에서 지운 파일입니다. 어느 쪽을 쓸까요?\n{path}") if deleted
+                    else tr(f"바이너리 파일입니다. 어느 쪽 파일을 쓸까요?\n{path}"))
         box.setInformativeText(f"① {ours_name}\n② {theirs_name}")
         ours = box.addButton(f"① {ours_name}", QMessageBox.AcceptRole)
         theirs = box.addButton(f"② {theirs_name}", QMessageBox.ActionRole)
@@ -1589,6 +1629,7 @@ class MainWindow(QMainWindow):
         except GitError as e:
             text = str(e)
         self.diff_panel.show_text(text, path=None if fc.conflicted else fc.path, staged=staged)
+        self._wt_diff = (view, fc.path)     # 새로고침 뒤에 같은 파일을 다시 보여 준다
 
     def _hunk_action(self, action: str, path: str, patch: str):
         if not self.client:
@@ -1840,13 +1881,13 @@ class MainWindow(QMainWindow):
         if not self.client:
             return
         st = self.client.status()
-        if not st.upstream:
+        if not st.upstream or self.client.push_target() is None:
             if st.branch == "(detached)":
                 QMessageBox.information(self, "Push", tr("분리된 HEAD 는 Push 할 수 없습니다. 브랜치를 만든 뒤 Push 하세요."))
                 return
             remote = self.client.default_remote()
-            name, ok = QInputDialog.getText(self, "Push",
-                                            tr("업스트림이 없습니다. 푸시할 원격 브랜치 이름:"),
+            why = tr(f"업스트림({st.upstream})과 브랜치 이름이 다릅니다.") if st.upstream else tr("업스트림이 없습니다.")
+            name, ok = QInputDialog.getText(self, "Push", why + " " + tr("푸시할 원격 브랜치 이름:"),
                                             text=st.branch)
             if not ok or not name:
                 return
@@ -1869,6 +1910,9 @@ class MainWindow(QMainWindow):
         if not st.upstream:
             QMessageBox.information(self, "Sync", tr("업스트림이 없어 Sync 할 수 없습니다. 먼저 Push 로 업스트림을 정하세요."))
             return
+        if self.client.push_target() is None:     # Pull 만 되고 Push 에서 멈추지 않게 먼저 알린다
+            QMessageBox.information(self, "Sync", tr("올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요."))
+            return
         if QMessageBox.question(self, "Sync", tr(f"Pull 후 Push 합니다. 계속할까요?\n({st.branch} ↔ {st.upstream})")) != QMessageBox.Yes:
             return
 
@@ -1883,6 +1927,9 @@ class MainWindow(QMainWindow):
         if not self.client:
             return
         st = self.client.status()
+        if self.client.push_target() is None:
+            QMessageBox.information(self, tr("강제 Push"), tr("올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요."))
+            return
         if QMessageBox.warning(
                 self, tr("강제 Push"),
                 tr(f"원격 '{st.upstream or st.branch}' 을(를) 로컬 '{st.branch}' 로 덮어씁니다.\n"
@@ -1948,10 +1995,12 @@ class MainWindow(QMainWindow):
     def _checkout_branch(self, name: str, kind: str):
         """브랜치 체크아웃 공용 핸들러(브랜치 트리 더블클릭/우클릭, 그래프 행 더블클릭).
         원격 브랜치는 같은 이름 로컬 브랜치가 있으면 그걸, 없으면 트래킹 브랜치를 만든다."""
+        local = name.split("/", 1)[-1] if kind == "remote" else name
+        if self._ref_filter.pop(f"refs/heads/{local}", None) is not None:
+            self._save_ref_filter()     # 그래프에서 숨긴 브랜치를 체크아웃하면 현재 위치가 보여야 한다
         if kind == "local":
             self._do(lambda: self.client.checkout(name))
         elif kind == "remote":
-            local = name.split("/", 1)[-1]
             if any(r.kind == "local" and r.name == local for r in self.client.refs()):
                 self._do(lambda: self.client.checkout(local))
             else:
@@ -2055,7 +2104,8 @@ class MainWindow(QMainWindow):
             return
         remotes = {r.name for r in refs if r.kind == "remote"}
         # 짝 원격 브랜치: 업스트림이 있으면 그것, 없으면 같은 이름의 origin/브랜치
-        remote = me.upstream if me.upstream in remotes else \
+        # 업스트림이 다른 이름이면(origin/main 에서 만든 브랜치) 짝이 아니다. 같이 지우자고 권하면 안 된다.
+        remote = me.upstream if me.upstream in remotes and me.upstream.split("/", 1)[-1] == name else \
             (f"origin/{name}" if f"origin/{name}" in remotes else "")
 
         box = QMessageBox(self)
@@ -2202,6 +2252,11 @@ class MainWindow(QMainWindow):
         paths = self._selected_worktree_paths() if self.client else []
         if not paths:
             return
+        tracked = set(self.client.tracked_files())
+        paths = [p for p in paths if p in tracked]      # 추적 안 하는 파일을 넘기면 git 이 영어 오류를 낸다
+        if not paths:
+            QMessageBox.information(self, tr("추적 중지"), tr("고른 파일은 아직 git 이 추적하지 않습니다."))
+            return
         if QMessageBox.question(self, tr("추적 중지"), tr("다음 파일을 git 추적에서 뺍니다(디스크 파일은 남음):\n")
                                 + self._names(paths)) == QMessageBox.Yes:
             self._do(lambda: self.client.untrack(paths))
@@ -2240,7 +2295,8 @@ class MainWindow(QMainWindow):
     def _compare_refs(self):
         if not self.client:
             return
-        names = ["HEAD"] + self._ref_names("local", "remote", "tag")
+        names = self._ref_names("local", "remote", "tag")
+        names = ["HEAD"] + names if names else []     # 커밋이 없으면 HEAD 도 비교할 수 없다
         a = self._pick(tr("비교"), tr("기준(왼쪽):"), names)
         b = a and self._pick(tr("비교"), tr(f"'{a}' 와 비교할 대상(오른쪽):"), names)
         if not b:
@@ -2249,6 +2305,7 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.critical(self, tr("비교 실패"), text)
             return
+        self._wt_diff = None
         self.diff_panel.show_text(text or tr(f"(차이 없음: {a} ↔ {b})"))
         self.statusBar().showMessage(tr(f"비교: {a} → {b}"), 5000)
 
@@ -2302,6 +2359,7 @@ class MainWindow(QMainWindow):
             self.right_stack.setCurrentWidget(self.worktree_page)
             return
         self._current_commit = c.hash
+        self._wt_diff = None
         self.right_stack.setCurrentWidget(self.commit_page)
         self._render_commit_detail(c)
         try:
@@ -2399,6 +2457,7 @@ class MainWindow(QMainWindow):
             text = self.client.commit_file_diff(self._current_commit, fc.path)
         except GitError as e:
             text = str(e)
+        self._wt_diff = None
         self.diff_panel.show_text(text)
 
     def _log_menu(self, pos):

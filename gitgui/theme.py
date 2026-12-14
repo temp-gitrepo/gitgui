@@ -46,7 +46,7 @@ PALETTES = {
         "badge_local": "#d5f0dc", "badge_remote": "#d6e6ff", "badge_tag": "#ecdcff",
         "badge_other": "#eceff1", "badge_bd": "#9aa5b4", "badge_text": "#1c2430",
         # 합친 배지(원격+로컬)용 진한 색 — 구간이 한눈에 갈리도록 흰 글자와 함께 쓴다
-        "badge_remote_strong": "#1976d2", "badge_local_strong": "#2e7d32", "badge_head_strong": "#e64a19",   # Material Blue 700 / Green 800 / Deep Orange 700
+        "badge_head_strong": "#e64a19",   # Material Deep Orange 700
         "badge_strong_text": "#ffffff",
         "current_bg": "#e3f5e8", "current_bd": "#2da44e",
         # 브랜치 목록에서 고른 브랜치의 줄기 강조
@@ -78,7 +78,7 @@ PALETTES = {
         "badge_head": "#bf360c", "badge_head_bd": "#ff8a65",   # Material Deep Orange 900 / 300
         "badge_local": "#17361f", "badge_remote": "#173055", "badge_tag": "#34244f",
         "badge_other": "#232b36", "badge_bd": "#4a5565", "badge_text": "#dfe5ee",
-        "badge_remote_strong": "#1976d2", "badge_local_strong": "#2e7d32", "badge_head_strong": "#d84315",   # Material Blue 700 / Green 800 / Deep Orange 800
+        "badge_head_strong": "#d84315",   # Material Deep Orange 800
         "badge_strong_text": "#ffffff",
         "current_bg": "#14301c", "current_bd": "#3fb950",
         "hl_line": "#ff3da5", "hl_bg": "#3d1230", "hl_bg_strong": "#6b1a50",

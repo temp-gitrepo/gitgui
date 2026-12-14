@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -180,6 +181,9 @@ class Cancelled(Exception):
         super().__init__(tr("취소됨"))
 
 
+_TRUST_LOCK = threading.Lock()
+
+
 class GitClient:
     # 지금 실행 중인 git 명령(진행 팝업의 진행 상태 칸에 보여줌). 문자열 대입이라 스레드 간 읽기 안전.
     last_command = ""
@@ -324,11 +328,14 @@ class GitClient:
         directory = GitClient.untrusted_dir(error)
         if not directory:
             return False
-        try:
-            GitClient.trust_dir(directory)
-        except (GitError, OSError):
-            return False      # 설정 파일을 못 쓰면 git 의 원래 오류를 그대로 보여 준다
-        return True
+        for _try in range(5):
+            try:
+                with _TRUST_LOCK:     # 저장소 목록은 여러 개를 동시에 읽는다. 설정 파일은 한 번에 하나만 쓸 수 있다
+                    GitClient.trust_dir(directory)
+                return True
+            except (GitError, OSError):
+                time.sleep(0.2)       # 다른 프로그램이 설정 파일을 잠깐 잡은 경우
+        return False                  # 끝내 못 쓰면 git 의 원래 오류를 그대로 보여 준다
 
     @staticmethod
     def trust_dir(directory: str):
@@ -718,8 +725,16 @@ class GitClient:
         except OSError:
             return False
 
+    def conflict_stages(self, path: str) -> set:
+        """충돌 파일에 남아 있는 쪽: "1"(공통 조상) "2"(ours) "3"(theirs). 2나 3이 없으면 그쪽에서 지운 것이다."""
+        out = self._on_paths(["ls-files", "-u"], [path], check=False)
+        return {line.split()[2] for line in out.splitlines()}
+
     def take_side(self, path: str, side: str):
-        """충돌 파일을 한쪽 것으로 정하고 스테이지한다. side: "ours" / "theirs"."""
+        """충돌 파일을 한쪽 것으로 정하고 스테이지한다. side: "ours" / "theirs". 그쪽에서 지웠으면 파일을 지운다."""
+        if ("2" if side == "ours" else "3") not in self.conflict_stages(path):
+            self._on_paths(["rm", "-f", "--quiet"], [path])
+            return
         self._on_paths(["checkout", f"--{side}"], [path])
         self.stage([path])
 
@@ -855,7 +870,8 @@ class GitClient:
                                    on_progress=on_progress)
 
     def delete_remote_branch(self, remote: str, branch: str, on_progress=None) -> str:
-        return self._run_streaming("push", "--progress", remote, "--delete", branch,
+        # 같은 이름의 태그가 있으면 이름만으로는 어느 것인지 몰라 git 이 거부한다
+        return self._run_streaming("push", "--progress", remote, "--delete", f"refs/heads/{branch}",
                                    on_progress=on_progress)
 
     def diff_refs(self, a: str, b: str) -> str:
@@ -1129,6 +1145,23 @@ class GitClient:
         names = self.remotes()
         return "origin" if "origin" in names or not names else names[0]
 
+    def push_target(self):
+        """지금 브랜치를 올릴 (원격, 원격 브랜치 ref). 정해지지 않았으면 None.
+        업스트림 이름이 다르면(origin/main 에서 만든 브랜치 등) push.default=upstream 일 때만 그쪽으로 올린다."""
+        def get(*a):
+            return self._run(*a, check=False).strip()
+        branch = get("symbolic-ref", "--short", "-q", "HEAD")
+        if not branch:
+            return None
+        merge = get("config", "--get", f"branch.{branch}.merge")
+        remote = (get("config", "--get", f"branch.{branch}.pushRemote") or get("config", "--get", "remote.pushDefault")
+                  or get("config", "--get", f"branch.{branch}.remote"))
+        if not merge or not remote:
+            return None
+        if merge != f"refs/heads/{branch}" and get("config", "--get", "push.default") not in ("upstream", "tracking"):
+            return None
+        return remote, merge
+
     def push(self, set_upstream_branch: str = "", remote="", force=False, on_progress=None):
         args = ["push", "--progress"]
         if force:
@@ -1136,6 +1169,12 @@ class GitClient:
         if set_upstream_branch:
             # 이름만 넘기면 그 이름의 로컬 브랜치가 올라간다. 지금 브랜치를 그 이름의 원격 브랜치로 보낸다.
             args += ["--set-upstream", remote or self.default_remote(), f"HEAD:refs/heads/{set_upstream_branch}"]
+        else:
+            # 올릴 곳을 꼭 적는다. 생략하면 push.default=matching 설정에서 다른 브랜치까지 (강제) 올라간다.
+            target = self.push_target()
+            if target is None:
+                raise GitError(args, 1, "", tr("올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요."))
+            args += [target[0], f"HEAD:{target[1]}"]
         return self._run_streaming(*args, on_progress=on_progress)
 
     # ---------------------------------------------------------------- misc

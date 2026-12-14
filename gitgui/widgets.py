@@ -9,7 +9,7 @@ import re
 import time
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap,
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap,
                            QPolygonF, QTextBlockFormat, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog, QFormLayout,
@@ -171,32 +171,61 @@ def build_partial_patch(file_header: str, raw: list, selected: set, reverse: boo
     m = _HUNK_FULL_RE.match(raw[0])
     if not m:
         return None
-    out, old, new, changed, prev_kept = [], 0, 0, False, True
+    out, changed, prev_kept = [], False, True     # out: [표시(" " "-" "+"), 내용, 줄바꿈 없음 표시]
     for i, line in enumerate(raw[1:], start=1):
         tag = line[:1]
         if tag == "\\":                       # "\ No newline at end of file" 은 앞 줄을 따라감
             if prev_kept:
-                out.append(line)
+                out[-1][2] = line
             continue
-        if tag == "+":
+        prev_kept = True
+        if tag in ("+", "-"):
             if i in selected:
-                out.append(line); new += 1; changed = True; prev_kept = True
-            elif reverse:
-                out.append(" " + line[1:]); old += 1; new += 1; prev_kept = True
+                out.append([tag, line[1:], ""]); changed = True
+            elif (tag == "+") == reverse:      # 적용 대상에 이미 있는 줄은 문맥으로, 없는 줄은 버린다
+                out.append([" ", line[1:], ""])
             else:
                 prev_kept = False
-        elif tag == "-":
-            if i in selected:
-                out.append(line); old += 1; changed = True; prev_kept = True
-            elif reverse:
-                prev_kept = False
-            else:
-                out.append(" " + line[1:]); old += 1; new += 1; prev_kept = True
         else:
-            out.append(line); old += 1; new += 1; prev_kept = True
+            out.append([" ", line[1:], ""])
     if not changed:
         return None
-    head = f"@@ -{m.group(1)},{old} +{m.group(2)},{new} @@{m.group(3)}"
+
+    # 줄바꿈 없는 줄은 이전/이후 각 쪽의 맨 끝에만 있을 수 있다. 뒤에 줄이 더 생긴 쪽은 줄바꿈을 붙인다
+    # (그러지 않으면 두 줄이 붙어 저장된다).
+    def last(i, side):
+        return not any(entry[0] in (" ", side) for entry in out[i + 1:])
+    result, old, new = [], 0, 0
+    for i, (tag, text, mark) in enumerate(out):
+        old += tag != "+"
+        new += tag != "-"
+        if not mark:
+            result.append(tag + text)
+        elif tag != " ":
+            result += [tag + text] + ([mark] if last(i, tag) else [])
+        else:
+            old_end, new_end = last(i, "-"), last(i, "+")
+            if old_end == new_end:
+                result += [" " + text] + ([mark] if old_end else [])
+            else:
+                result += ["-" + text] + ([mark] if old_end else []) + ["+" + text] + ([mark] if new_end else [])
+    out = result
+    # 삭제한(새로 만든) 파일에서 일부 줄만 고르면 결과에 파일이 남으므로 "삭제/생성" 이 아니라 수정 패치여야 한다.
+    old_start, new_start = m.group(1), m.group(2)
+    lines = file_header.split("\n")
+    for gone, mode, empty, other, count in (("+++ ", "deleted file mode", "+++ /dev/null", "--- ", new),
+                                            ("--- ", "new file mode", "--- /dev/null", "+++ ", old)):
+        if count and any(x.startswith(mode) for x in lines):
+            source = next(x for x in lines if x.startswith(other))[4:]
+            swapped = source.replace("a/", "b/", 1) if gone == "+++ " else source.replace("b/", "a/", 1)
+            lines = [gone + swapped if x.startswith(empty) else x
+                     for x in lines if not x.startswith((mode, "index "))]
+            file_header = "\n".join(lines)
+            if gone == "+++ ":
+                new_start = "1" if new_start == "0" else new_start
+            else:
+                old_start = "1" if old_start == "0" else old_start
+    head = f"@@ -{old_start},{old} +{new_start},{new} @@{m.group(3)}"
     return file_header + "\n" + head + "\n" + "\n".join(out) + "\n"
 
 
@@ -1073,8 +1102,8 @@ class CloneDialog(QDialog):
         self._buttons.button(QDialogButtonBox.Ok).setEnabled(bool(self.url_edit.text().strip()))
 
     def dest(self) -> str:
-        url = self.url_edit.text().strip().rstrip("/")
-        name = self.name_edit.text().strip() or re.sub(r"\.git$", "", re.split(r"[/:\\]", url)[-1])
+        url = re.sub(r"([/\\]\.git|\.git)$", "", self.url_edit.text().strip().rstrip("/\\"))
+        name = self.name_edit.text().strip() or re.split(r"[/:\\]", url)[-1]
         return os.path.join(self.dir_edit.text().strip(), name)
 
 
@@ -1136,7 +1165,9 @@ class RepoSettingsDialog(QDialog):
                 w = QComboBox()
                 w.addItems(choices)
                 cur = values.get(key, "")
-                w.setCurrentIndex(choices.index(cur) if cur in choices else 0)
+                if cur and w.findText(cur) < 0:
+                    w.addItem(cur)      # 목록에 없는 값(예: pull.rebase=merges)도 그대로 둔다. 안 그러면 저장할 때 지워진다
+                w.setCurrentIndex(max(w.findText(cur), 0) if cur else 0)
                 if hint:
                     w.setToolTip(tr(f"전역 값: {hint}"))
             self._widgets[key] = w
@@ -1613,12 +1644,12 @@ class GraphDelegate(QStyledItemDelegate):
         fm = option.fontMetrics
         if is_current:
             label = tr("현재 위치")
-            w = fm.horizontalAdvance(label) + 10
+            bold = QFont(option.font)
+            bold.setBold(True)
+            w = QFontMetrics(bold).horizontalAdvance(label) + 10     # 굵게 쓰므로 폭도 굵은 글꼴로 잰다
             painter.setBrush(theme.qc("badge_local"))
             painter.setPen(QPen(theme.qc("current_bd")))
             painter.drawRoundedRect(x, r.top() + 3, w, r.height() - 6, 3, 3)
-            bold = QFont(option.font)
-            bold.setBold(True)
             painter.setFont(bold)
             painter.setPen(QPen(theme.qc("badge_text")))
             painter.drawText(x + 5, midy + fm.ascent() // 2 - 1, label)
@@ -1631,7 +1662,8 @@ class GraphDelegate(QStyledItemDelegate):
             parts = segs.get((label, kind))
             if parts:
                 # 합친 배지: "origin/" 구간은 원격 색, 나머지 "브랜치명 (로컬)" 구간은 로컬(또는 HEAD) 색. 테두리는 하나.
-                bgkey = {"head": "badge_head_strong", "local": "badge_local_strong", "remote": "badge_remote_strong"}
+                # 진한 색은 지금 체크아웃한 브랜치만 쓴다. 다른 브랜치까지 진하면 현재 위치가 묻힌다.
+                bgkey = {"head": "badge_head_strong", "local": "badge_local", "remote": "badge_remote"}
                 path = QPainterPath()
                 path.addRoundedRect(x, r.top() + 3, w, r.height() - 6, 3, 3)
                 painter.save()
@@ -1643,14 +1675,14 @@ class GraphDelegate(QStyledItemDelegate):
                     sw = fm.horizontalAdvance(txt) + (5 if si == 0 else 0) + (5 if si == len(parts) - 1 else 0)
                     painter.setBrush(theme.qc(bgkey[sk]))
                     painter.drawRect(px, r.top() + 3, sw, r.height() - 6)
-                    spans.append((px + (5 if si == 0 else 0), txt))
+                    spans.append((px + (5 if si == 0 else 0), txt, sk))
                     px += sw
                 painter.restore()
                 painter.setBrush(Qt.NoBrush)
                 painter.setPen(QPen(theme.qc("badge_head_bd"), 2) if kind == "head" else QPen(theme.qc("badge_bd")))
                 painter.drawRoundedRect(x, r.top() + 3, w, r.height() - 6, 3, 3)
-                painter.setPen(QPen(theme.qc("badge_strong_text")))   # 진한 바탕 위 흰 글자로 대비를 높인다
-                for tx, txt in spans:
+                for tx, txt, sk in spans:
+                    painter.setPen(QPen(theme.qc("badge_strong_text" if sk == "head" else "badge_text")))
                     painter.drawText(tx, midy + fm.ascent() // 2 - 1, txt)
                 return x + w + 4
             if kind == "more":

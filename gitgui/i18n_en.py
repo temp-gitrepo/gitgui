@@ -2,6 +2,13 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요.": "No remote branch is set for this push. Use the Push button to choose the remote branch name.",
+    "업스트림({})과 브랜치 이름이 다릅니다.": "The upstream ({}) has a different branch name.",
+    "업스트림이 없습니다.": "There is no upstream.",
+    "푸시할 원격 브랜치 이름:": "Remote branch name to push to:",
+    "고른 파일은 아직 git 이 추적하지 않습니다.": "Git does not track the selected files yet.",
+    " — 지움": " — deleted",
+    "한쪽에서 지운 파일입니다. 어느 쪽을 쓸까요?\n{}": "One side deleted this file. Which side do you want?\n{}",
     "분리된 HEAD 는 Push 할 수 없습니다. 브랜치를 만든 뒤 Push 하세요.": "Cannot push a detached HEAD. Create a branch first, then push.",
     "모든 태그를 {} 에 Push 할까요?": "Push all tags to {}?",
     "GitGui 첫 설정": "GitGui first-time setup",
