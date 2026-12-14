@@ -831,10 +831,16 @@ class GitClient:
         return self._run_streaming(*args, on_progress=on_progress)
 
     def pull(self, rebase=False, on_progress=None):
-        args = ["pull", "--progress"]
+        # 커밋하지 않은 변경은 잠시 보관했다가 pull 뒤에 되돌린다(없으면 pull.rebase 설정에서 pull 이 거부된다)
+        args = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true", "pull", "--progress"]
         if rebase:
             args.append("--rebase")
-        return self._run_streaming(*args, on_progress=on_progress)
+        out = self._run_streaming(*args, on_progress=on_progress)
+        # 되돌리다 충돌이 나도 git 은 성공으로 끝내므로 직접 확인해 알린다
+        if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip():
+            raise GitError(args, 1, "", tr("Pull 은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 충돌이 났습니다.\n"
+                                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에도 남아 있습니다."))
+        return out
 
     def push(self, set_upstream_branch: str = "", remote="origin", force=False, on_progress=None):
         args = ["push", "--progress"]
