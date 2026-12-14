@@ -192,10 +192,18 @@ class MainWindow(QMainWindow):
         self.op_skip_btn.clicked.connect(self._op_skip)
         self.op_abort_btn = QPushButton(tr("중단"))
         self.op_abort_btn.clicked.connect(self._op_abort)
-        for b in (self.op_continue_btn, self.op_skip_btn, self.op_abort_btn):
+        self.resolve_btn = QPushButton(tr("충돌 해결…"))
+        self.resolve_btn.clicked.connect(self._resolve_first_conflict)
+        for b in (self.resolve_btn, self.op_continue_btn, self.op_skip_btn, self.op_abort_btn):
             op_lay.addWidget(b)
-        self.op_banner.hide()
-        self.statusBar().addPermanentWidget(self.op_banner)
+        op_lay.addStretch(1)
+        self.addToolBarBreak()
+        self.op_bar = QToolBar()
+        self.op_bar.setMovable(False)
+        self.op_bar.toggleViewAction().setEnabled(False)
+        self.op_bar.addWidget(self.op_banner)
+        self.addToolBar(self.op_bar)
+        self.op_bar.hide()
 
     def _build_worktree_tab(self) -> QWidget:
         self.worktree_splitter = v = QSplitter(Qt.Vertical)
@@ -540,9 +548,9 @@ class MainWindow(QMainWindow):
         if not stashes:
             m.addAction(tr("(스태시 없음)")).setEnabled(False)
         for ref, msg in stashes:
-            m.addAction(tr(f"{ref}  {msg}  적용"), lambda r=ref: self._do(lambda: self.client.stash_apply(r)))
+            m.addAction(tr(f"{ref}  {msg}  적용"), lambda r=ref, t=msg: self._stash_action("apply", r, t))
             m.addAction(tr(f"{ref}  {msg}  꺼내기(pop)"),
-                        lambda r=ref: self._do(lambda: self.client.stash_apply(r, pop=True)))
+                        lambda r=ref, t=msg: self._stash_action("pop", r, t))
 
     def apply_latest_stash(self):
         if not self.client:
@@ -551,9 +559,27 @@ class MainWindow(QMainWindow):
         if not stashes:
             self.statusBar().showMessage(tr("적용할 스태시가 없습니다"), 3000)
             return
-        ref, msg = stashes[0]
-        if QMessageBox.question(self, tr("스태시 적용"), tr(f"가장 최근 스태시를 적용할까요?\n{ref}  {msg}")) == QMessageBox.Yes:
-            self._do(lambda: self.client.stash_apply(ref))
+        self._stash_action("apply", *stashes[0])
+
+    def _stash_action(self, action: str, ref: str, msg: str = ""):
+        """action: "apply" / "pop" / "drop". 툴바·펼침 메뉴·왼쪽 트리가 모두 여기를 부른다."""
+        title, question = {
+            "apply": (tr("스태시 적용"), tr(f"이 스태시를 적용할까요?\n{ref}  {msg}")),
+            "pop": (tr("스태시 꺼내기"), tr(f"이 스태시를 적용하고 목록에서 지울까요?\n{ref}  {msg}")),
+            "drop": (tr("스태시 삭제"), tr(f"이 스태시를 삭제할까요? 되돌리기 어렵습니다.\n{ref}  {msg}")),
+        }[action]
+        if QMessageBox.question(self, title, question) != QMessageBox.Yes:
+            return
+        if action == "drop":
+            self._do(lambda: self.client.stash_drop(ref))
+        else:
+            self._do(lambda: self.client.stash_apply(ref, pop=action == "pop"))
+
+    def _rebase_onto(self, ref: str, shown: str = ""):
+        """리베이스는 어디서 눌러도 확인을 거친다."""
+        if QMessageBox.question(self, tr("리베이스"),
+                                tr(f"현재 브랜치를 {shown or ref} 위로 리베이스할까요?")) == QMessageBox.Yes:
+            self._do(lambda: self.client.rebase(ref))
 
     # ----------------------------------------------------------- repo open
     def choose_repo(self):
@@ -609,8 +635,10 @@ class MainWindow(QMainWindow):
             return True
         if opening and not found:
             return False
-        if opening and len(found) == 1:
-            self.open_repo(found[0])
+        if opening:
+            path = found[0] if len(found) == 1 else self._pick(tr("저장소 열기"), tr("열 저장소:"), found)
+            if path:
+                self.open_repo(path)
             return True
         known = {self._pkey(p) for p in self._recent_repos()} | \
             {self._pkey(q) for ps in self._repo_groups().values() for q in ps}
@@ -626,8 +654,6 @@ class MainWindow(QMainWindow):
         # 새로 등록한 저장소만 상태를 읽는다 — "3/12  저장소이름" 진행 팝업이 뜬다.
         self._populate_repo_list(self._recent_repos(), current=self.client.workdir if self.client else "",
                                  use_cache=True)
-        if opening and dlg.checked_items():
-            self.open_repo(dlg.checked_items()[0])
         return True
 
     def _close_repo(self):
@@ -1163,7 +1189,7 @@ class MainWindow(QMainWindow):
         st, refs, stashes = data["st"], data["refs"], data["stashes"]
         commits, op = data["commits"], data["op"]
         self._update_current_repo_label(st)
-        self.unstaged_model.set_items(st.unstaged + st.conflicts)
+        self.unstaged_model.set_items(st.conflicts + st.unstaged)   # 충돌을 맨 위에
         self.staged_model.set_items(st.staged)
 
         # 아직 커밋되지 않은 작업 트리 변경을 그래프 맨 위에 가상 행으로 보여준다.
@@ -1231,12 +1257,18 @@ class MainWindow(QMainWindow):
             f"변경 {len(st.unstaged)} · 스테이지 {len(st.staged)} · 충돌 {len(st.conflicts)}"))
 
         self._current_op = op
+        conflicts = [f.path for f in st.conflicts]
         if op:
             self.op_label.setText(tr(f"⚠ 진행 중: {op}  —  충돌 해결 후 계속하거나 중단하세요"))
-            self.op_skip_btn.setVisible(op in ("rebase", "cherry-pick"))
-            self.op_banner.show()
-        else:
-            self.op_banner.hide()
+        elif conflicts:
+            self.op_label.setText(tr(f"⚠ 충돌 {len(conflicts)}개: {', '.join(conflicts[:3])}  —  "
+                                     "해결하거나 되돌리세요"))
+        self.resolve_btn.setVisible(bool(conflicts))
+        self.op_continue_btn.setVisible(bool(op))
+        self.op_abort_btn.setVisible(bool(op))
+        self.op_skip_btn.setVisible(op in ("rebase", "cherry-pick"))
+        self.op_banner.setVisible(bool(op or conflicts))
+        self.op_bar.setVisible(bool(op or conflicts))
 
         if self.amend_cb.isChecked() and not self.commit_msg.toPlainText().strip():
             self.commit_msg.setPlainText(self.client.last_commit_message())
@@ -1469,7 +1501,15 @@ class MainWindow(QMainWindow):
         else:
             self.unstage_selected()
 
+    def _resolve_first_conflict(self):
+        paths = self.client.unmerged() if self.client else []
+        if paths:
+            self._resolve_conflict(paths[0])
+
     def _resolve_conflict(self, path):
+        if self.client.is_binary_file(path):
+            self._resolve_binary(path)
+            return
         versions = self.client.conflict_versions(path)
         full = os.path.join(self.client.workdir, path)
         try:
@@ -1479,11 +1519,27 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, tr("오류"), str(e))
             return
         dlg = ConflictResolveDialog(self, path, versions["base"], versions["ours"],
-                                    versions["theirs"], merged)
+                                    versions["theirs"], merged, self.client.conflict_sides(path))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self.client.resolve_conflict(path, dlg.resolved_text())
         self.refresh()
+
+    def _resolve_binary(self, path):
+        """바이너리는 합치거나 글로 고칠 수 없으므로 어느 쪽 파일을 쓸지만 고른다."""
+        ours_name, theirs_name = self.client.conflict_sides(path)
+        box = QMessageBox(self)
+        box.setWindowTitle(tr("충돌 해결"))
+        box.setIcon(QMessageBox.Question)
+        box.setText(tr(f"바이너리 파일입니다. 어느 쪽 파일을 쓸까요?\n{path}"))
+        box.setInformativeText(f"① {ours_name}\n② {theirs_name}")
+        ours = box.addButton(f"① {ours_name}", QMessageBox.AcceptRole)
+        theirs = box.addButton(f"② {theirs_name}", QMessageBox.ActionRole)
+        box.addButton(tr("취소"), QMessageBox.RejectRole)
+        box.exec()
+        side = {ours: "ours", theirs: "theirs"}.get(box.clickedButton())
+        if side:
+            self._do(lambda: self.client.take_side(path, side))
 
     def _show_wt_diff(self, view):
         rows = self._selected_rows(view)
@@ -1717,6 +1773,11 @@ class MainWindow(QMainWindow):
         if self.client:
             self._async(lambda on_progress=None: self.client.fetch(on_progress=on_progress), "Fetch")
 
+    def _pull_mode(self) -> str:
+        """Pull 선택 창에서 마지막으로 고른 방식(처음에는 리베이스). Sync 도 이 값을 쓴다."""
+        last = self.settings.value("pull_mode", "")
+        return last if last in self.client.PULL_MODES else "rebase"
+
     def do_pull(self, mode=""):
         """mode 가 없으면(Pull 버튼) 방식을 고르게 하고, 있으면(펼침 메뉴) 확인만 받는다."""
         if not self.client:
@@ -1726,9 +1787,7 @@ class MainWindow(QMainWindow):
             labels = [tr("리베이스 — 내 커밋을 원격 커밋 뒤에 다시 쌓기"),
                       tr("머지 — 원격 변경을 합치기(갈라졌으면 머지 커밋)"),
                       tr("fast-forward only — 갈라졌으면 받지 않고 멈추기")]
-            last = self.settings.value("pull_mode", "")
-            if last not in modes:                   # 처음에는 리베이스
-                last = "rebase"
+            last = self._pull_mode()
             choice, ok = QInputDialog.getItem(self, "Pull", tr("Pull 방식:"), labels, modes.index(last), False)
             if not ok:
                 return
@@ -1771,8 +1830,10 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "Sync", tr(f"Pull 후 Push 합니다. 계속할까요?\n({st.branch} ↔ {st.upstream})")) != QMessageBox.Yes:
             return
 
+        mode = self._pull_mode()     # 설정은 화면 스레드에서 읽는다
+
         def run(on_progress=None):
-            out = self.client.pull(on_progress=on_progress)
+            out = self.client.pull(mode, on_progress=on_progress)
             return (out or "") + (self.client.push(on_progress=on_progress) or "")
         self._async(run, "Sync")
 
@@ -1904,7 +1965,7 @@ class MainWindow(QMainWindow):
                 menu.addAction(tr("체크아웃"), lambda: self._tree_double_clicked(item))
                 menu.addAction(tr("현재 브랜치에 머지…"), lambda: self._merge_ref(r.name, tr(f"'{r.name}' 브랜치")))
                 menu.addAction(tr("현재 브랜치를 여기로 리베이스"),
-                               lambda: self._do(lambda: self.client.rebase(r.name)))
+                               lambda: self._rebase_onto(r.name))
             if r.kind == "local":
                 menu.addSeparator()
                 menu.addAction(tr("이름 변경…"), lambda: self._rename_branch(r.name))
@@ -1915,9 +1976,9 @@ class MainWindow(QMainWindow):
             if r.kind == "tag":
                 menu.addAction(tr("체크아웃(detached)"), lambda: self._do(lambda: self.client.checkout(r.name)))
         elif kind == "stash":
-            menu.addAction(tr("적용(apply)"), lambda: self._do(lambda: self.client.stash_apply(payload)))
-            menu.addAction(tr("적용 후 삭제(pop)"), lambda: self._do(lambda: self.client.stash_apply(payload, pop=True)))
-            menu.addAction(tr("삭제(drop)"), lambda: self._do(lambda: self.client.stash_drop(payload)))
+            menu.addAction(tr("적용(apply)"), lambda: self._stash_action("apply", payload))
+            menu.addAction(tr("적용 후 삭제(pop)"), lambda: self._stash_action("pop", payload))
+            menu.addAction(tr("삭제(drop)"), lambda: self._stash_action("drop", payload))
         elif kind == "submodule":
             menu.addAction(tr("서브모듈 열기"), lambda: self._open_submodule(payload))
             menu.addAction(tr("모든 서브모듈 초기화/업데이트"), self._update_submodules)
@@ -2045,7 +2106,7 @@ class MainWindow(QMainWindow):
         if self.client:
             name = self._pick(tr("리베이스"), tr("현재 브랜치를 이 위로 리베이스:"), self._ref_names("local", "remote"))
             if name:
-                self._do(lambda: self.client.rebase(name))
+                self._rebase_onto(name)
 
     def _set_upstream(self):
         if not self.client:
@@ -2418,9 +2479,7 @@ class MainWindow(QMainWindow):
                     tr("스쿼시: 변경을 스테이지에 올렸습니다 — 작업 트리 행에서 메시지 확인 후 커밋하세요"), 6000)
 
     def _rebase_onto_commit(self, c: Commit):
-        if QMessageBox.question(self, tr("리베이스"),
-                                tr(f"현재 브랜치를 {c.short} 위로 리베이스할까요?")) == QMessageBox.Yes:
-            self._do(lambda: self.client.rebase(c.hash))
+        self._rebase_onto(c.hash, c.short)
 
     def _reset_menu(self, c: Commit):
         modes = [tr("Mixed — 작업 파일 유지, 스테이지만 비움"), tr("Soft — 작업 파일·스테이지 유지"),

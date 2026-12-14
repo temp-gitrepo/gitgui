@@ -1235,7 +1235,7 @@ class ConflictResolveDialog(QDialog):
     """충돌 파일의 base/ours/theirs 를 나란히 보여주고, 고친 내용을 저장+스테이지한다."""
 
     def __init__(self, parent, path: str, base_text: str, ours_text: str,
-                theirs_text: str, merged_text: str):
+                theirs_text: str, merged_text: str, sides: tuple = None):
         super().__init__(parent)
         self.setWindowTitle(tr(f"충돌 해결 — {path}"))
         self.resize(1000, 650)
@@ -1243,8 +1243,9 @@ class ConflictResolveDialog(QDialog):
         lay = QVBoxLayout(self)
         top = QSplitter(Qt.Horizontal)
         top.addWidget(self._readonly_pane(tr("BASE(공통 조상)"), base_text))
-        top.addWidget(self._readonly_pane(tr("OURS(내 쪽)"), ours_text))
-        top.addWidget(self._readonly_pane(tr("THEIRS(상대 쪽)"), theirs_text))
+        ours_name, theirs_name = sides or (tr("OURS(내 쪽)"), tr("THEIRS(상대 쪽)"))
+        top.addWidget(self._readonly_pane(f"① {ours_name}", ours_text))
+        top.addWidget(self._readonly_pane(f"② {theirs_name}", theirs_text))
         lay.addWidget(top, 3)
 
         lay.addWidget(QLabel(tr("<b>결과(직접 편집 후 저장)</b>")))
@@ -1255,9 +1256,9 @@ class ConflictResolveDialog(QDialog):
         lay.addWidget(self.editor, 2)
 
         btn_row = QHBoxLayout()
-        use_ours = QPushButton(tr("우리 것 전체 사용"))
+        use_ours = QPushButton(tr(f"① 전체 사용: {ours_name}"))
         use_ours.clicked.connect(lambda: self.editor.setPlainText(ours_text))
-        use_theirs = QPushButton(tr("상대 것 전체 사용"))
+        use_theirs = QPushButton(tr(f"② 전체 사용: {theirs_name}"))
         use_theirs.clicked.connect(lambda: self.editor.setPlainText(theirs_text))
         btn_row.addWidget(use_ours)
         btn_row.addWidget(use_theirs)

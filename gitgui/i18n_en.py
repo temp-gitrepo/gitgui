@@ -2,8 +2,32 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
-    "바이너리 파일은 합칠 수 없어 작업하던 내 파일을 그대로 두었습니다. 옮겨 온 브랜치의 파일이 필요하면 '되돌리기'를 하세요. 보관본은 stash 목록에도 남아 있습니다.":
-        "Binary files cannot be merged, so your own working files were kept. Use 'Discard' if you want the new branch's version. A copy also stays in the stash list.",
+    "현재 브랜치 '{}' 의 파일": "File from current branch '{}'",
+    "'{}' 의 파일 (올라탈 대상)": "File from '{}' (rebase target)",
+    "'{}' 의 파일 (리베이스 중인 내 커밋)": "File from '{}' (my commit being rebased)",
+    "'{}' 의 파일 ({} 대상)": "File from '{}' ({} source)",
+    "'{}' 에서 작업하던 내 파일 ({} 에 보관)": "My working file from '{}' (kept in {})",
+    "가져오던 쪽의 파일": "Incoming file",
+    "① 전체 사용: {}": "Use all of ①: {}",
+    "② 전체 사용: {}": "Use all of ②: {}",
+    "작업은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 충돌이 났습니다.\n충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에도 남아 있습니다.":
+        "The operation finished, but restoring your uncommitted changes caused conflicts.\nFix the files with conflict markers. Your original changes are also kept in the stash list.",
+    "저장소 열기": "Open repository",
+    "열 저장소:": "Repository to open:",
+    "이 스태시를 적용할까요?\n{}  {}": "Apply this stash?\n{}  {}",
+    "스태시 꺼내기": "Pop stash",
+    "이 스태시를 적용하고 목록에서 지울까요?\n{}  {}": "Apply this stash and remove it from the list?\n{}  {}",
+    "스태시 삭제": "Delete stash",
+    "이 스태시를 삭제할까요? 되돌리기 어렵습니다.\n{}  {}": "Delete this stash? This is hard to undo.\n{}  {}",
+    "⚠ 충돌 {}개: {}  —  해결하거나 되돌리세요": "⚠ {} conflict(s): {}  —  resolve or discard",
+    "충돌 해결": "Resolve conflict",
+    "바이너리 파일입니다. 어느 쪽 파일을 쓸까요?\n{}": "This is a binary file. Which version do you want?\n{}",
+    "현재 브랜치 쪽(ours)": "Current branch (ours)",
+    "가져오던 쪽(theirs)": "Incoming (theirs)",
+    "가져오던 쪽: 머지·리베이스의 상대 커밋, 스태시라면 보관해 둔 내 파일":
+        "Incoming: the other commit of a merge/rebase, or for a stash, your own stashed file",
+    "바이너리 파일은 합칠 수 없어 작업하던 내 파일을 그대로 두었습니다. 지금 브랜치의 파일이 필요하면 '되돌리기'를 하세요. 보관본은 stash 목록에도 남아 있습니다.":
+        "Binary files cannot be merged, so your own working files were kept. Use 'Discard' if you want the current branch's version. A copy also stays in the stash list.",
     "체크아웃은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.":
         "Checkout finished, but restoring your uncommitted changes failed.\nFix the files with conflict markers. Your original changes are kept in the stash list.",
     "리베이스 — 내 커밋을 원격 커밋 뒤에 다시 쌓기": "Rebase — replay my commits on top of the remote ones",

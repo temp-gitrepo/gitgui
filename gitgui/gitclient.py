@@ -526,6 +526,58 @@ class GitClient:
             out[key] = text if ok else ""
         return out
 
+    def _branch_of(self, rev: str) -> str:
+        """rev 를 가리키는 브랜치 이름. 없으면 짧은 해시."""
+        names = self._run("for-each-ref", "--points-at", rev, "--format=%(refname:short)",
+                          "refs/heads", "refs/remotes", check=False).split()
+        names = [n for n in names if not n.endswith("/HEAD")]
+        return ", ".join(names[:2]) or self._run("rev-parse", "--short", rev, check=False).strip()
+
+    def conflict_sides(self, path: str) -> tuple:
+        """충돌 파일의 (ours 설명, theirs 설명) — 어느 브랜치의 파일인지 이름으로 알려 준다."""
+        current = self._run("symbolic-ref", "-q", "--short", "HEAD", check=False).strip() or self._branch_of("HEAD")
+        ours = tr(f"현재 브랜치 '{current}' 의 파일")
+        gd = self._git_dir()
+
+        def read(*parts):
+            try:
+                with open(os.path.join(gd, *parts), encoding="utf-8") as f:
+                    return f.read().strip()
+            except OSError:
+                return ""
+
+        for d in ("rebase-merge", "rebase-apply"):     # 리베이스 중에는 ours 가 "올라탈 곳" 이다
+            onto = read(d, "onto")
+            if onto:
+                branch = read(d, "head-name").replace("refs/heads/", "")
+                return (tr(f"'{self._branch_of(onto)}' 의 파일 (올라탈 대상)"),
+                        tr(f"'{branch}' 의 파일 (리베이스 중인 내 커밋)"))
+        for head in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            rev = read(head).split("\n")[0]
+            if rev:
+                return ours, tr(f"'{self._branch_of(rev)}' 의 파일 ({head.split('_')[0].lower()} 대상)")
+        # 스태시: 충돌의 theirs(:3) 와 같은 내용을 가진 stash 를 찾아 보관한 브랜치를 알려 준다
+        entry = [ln.split() for ln in self._run("ls-files", "-u", "--", path, check=False).splitlines()]
+        blob = next((e[1] for e in entry if e[2] == "3"), "")
+        for line in self._run("stash", "list", "--format=%gd%x09%gs", check=False).splitlines():
+            ref, _, subject = line.partition("\t")
+            if blob and self._run("rev-parse", "-q", "--verify", f"{ref}:{path}", check=False).strip() == blob:
+                where = subject.split(":")[0].split(" on ")[-1].replace("On ", "")
+                return ours, tr(f"'{where}' 에서 작업하던 내 파일 ({ref} 에 보관)")
+        return ours, tr("가져오던 쪽의 파일")
+
+    def is_binary_file(self, path: str) -> bool:
+        try:
+            with open(os.path.join(self.workdir, path), "rb") as f:
+                return b"\0" in f.read(8000)
+        except OSError:
+            return False
+
+    def take_side(self, path: str, side: str):
+        """충돌 파일을 한쪽 것으로 정하고 스테이지한다. side: "ours" / "theirs"."""
+        self._run("checkout", f"--{side}", "--", path)
+        self.stage([path])
+
     def resolve_conflict(self, path: str, content: str):
         """해결한 내용을 파일에 쓰고 스테이지한다."""
         full = os.path.join(self.workdir, path)
@@ -723,13 +775,21 @@ class GitClient:
         return self._run("log", "-1", "--pretty=%B", rev, "--", check=False).rstrip("\n")
 
     # ------------------------------------------------------------ branches
-    def _restore_binary_conflicts(self) -> bool:
+    def unmerged(self) -> list:
+        return [p for p in self._run("diff", "--name-only", "-z", "--diff-filter=U", check=False).split("\0") if p]
+
+    def _after_autostash(self, args):
+        """자동 보관한 변경을 되돌리다 난 충돌을 확인한다(git 은 이때도 성공으로 끝낸다)."""
+        if self.unmerged() and self._restore_binary_conflicts():
+            raise GitError(args, 1, "", tr("작업은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 충돌이 났습니다.\n"
+                                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에도 남아 있습니다."))
+
+    def _restore_binary_conflicts(self, stash: str = "refs/stash") -> bool:
         """보관한 변경을 되돌리다 난 충돌 중 바이너리는 합칠 수 없으므로 내 파일(보관본)을 그대로 쓴다.
         반환값: 손대야 할 충돌이 남았는지. 보관본은 stash 목록에 그대로 둔다."""
-        unmerged = lambda: self._run("diff", "--name-only", "-z", "--diff-filter=U", check=False).split("\0")
         restored = []
-        for path in filter(None, unmerged()):
-            if not self._run("diff", "--numstat", "HEAD", "refs/stash", "--", path, check=False).startswith("-\t-"):
+        for path in self.unmerged():
+            if not self._run("diff", "--numstat", "HEAD", stash, "--", path, check=False).startswith("-\t-"):
                 continue
             try:
                 self._run("checkout", "--theirs", "--", path)
@@ -738,9 +798,9 @@ class GitClient:
             self._run("reset", "-q", "--", path)
             restored.append(path)
         if restored:
-            self.notice = tr("바이너리 파일은 합칠 수 없어 작업하던 내 파일을 그대로 두었습니다. 옮겨 온 브랜치의 파일이 필요하면 "
+            self.notice = tr("바이너리 파일은 합칠 수 없어 작업하던 내 파일을 그대로 두었습니다. 지금 브랜치의 파일이 필요하면 "
                              "'되돌리기'를 하세요. 보관본은 stash 목록에도 남아 있습니다.") + "\n\n" + "\n".join(restored)
-        return any(unmerged())
+        return bool(self.unmerged())
 
     def _checkout_keeping_changes(self, *args):
         """체크아웃한다. 커밋하지 않은 변경 때문에 거부되면 보관 → 체크아웃 → 되돌리기."""
@@ -816,7 +876,10 @@ class GitClient:
         return self._run("format-patch", "-1", commit_hash, "-o", out_dir).strip()
 
     def rebase(self, upstream: str):
-        return self._run("rebase", upstream)
+        args = ["-c", "rebase.autoStash=true", "rebase", upstream]
+        out = self._run(*args)
+        self._after_autostash(args)
+        return out
 
     def rebase_interactive(self, base: str, todo_text: str) -> str:
         """todo_text 로 git-rebase-todo 를 미리 정해서 'git rebase -i' 를 비대화형으로 돌린다.
@@ -832,12 +895,15 @@ class GitClient:
                 f.write(todo_text)
             env = os.environ.copy()
             env["GIT_SEQUENCE_EDITOR"] = "cp " + shlex.quote(todo_path.replace("\\", "/"))
-            cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", "rebase", "-i", base]
+            cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false",
+                   "-c", "rebase.autoStash=true", "rebase", "-i", base]
             proc = subprocess.run(
                 cmd, cwd=self.workdir, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
             )
+            if proc.returncode == 0:
+                self._after_autostash(["rebase", "-i", base])
             return proc.stdout + proc.stderr
         finally:
             try:
@@ -848,10 +914,14 @@ class GitClient:
     def operation_continue(self, op: str) -> str:
         if op == "merge":
             return self._run("commit", "--no-edit")
-        return self._run(op, "--continue")
+        out = self._run(op, "--continue")
+        self._after_autostash([op, "--continue"])
+        return out
 
     def operation_skip(self, op: str) -> str:
-        return self._run(op, "--skip")
+        out = self._run(op, "--skip")
+        self._after_autostash([op, "--skip"])
+        return out
 
     def operation_abort(self, op: str) -> str:
         return self._run(op, "--abort")
@@ -878,7 +948,13 @@ class GitClient:
         return self._run(*args)
 
     def stash_apply(self, ref: str, pop=False):
-        return self._run("stash", "pop" if pop else "apply", ref)
+        clean = not self.unmerged()     # 이미 충돌 중이면 남의 충돌을 건드리지 않는다
+        try:
+            return self._run("stash", "pop" if pop else "apply", ref)
+        except GitError:
+            if clean and self.unmerged() and not self._restore_binary_conflicts(ref):
+                return ""
+            raise
 
     def stash_drop(self, ref: str):
         return self._run("stash", "drop", ref)
@@ -899,11 +975,7 @@ class GitClient:
         args = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true", "pull", "--progress"]
         args += self.PULL_MODES.get(mode, [])
         out = self._run_streaming(*args, on_progress=on_progress)
-        # 되돌리다 충돌이 나도 git 은 성공으로 끝내므로 직접 확인해 알린다
-        if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip() \
-                and self._restore_binary_conflicts():
-            raise GitError(args, 1, "", tr("Pull 은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 충돌이 났습니다.\n"
-                                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에도 남아 있습니다."))
+        self._after_autostash(args)
         return out
 
     def push(self, set_upstream_branch: str = "", remote="origin", force=False, on_progress=None):
