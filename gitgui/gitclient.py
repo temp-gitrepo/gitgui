@@ -833,10 +833,6 @@ class GitClient:
     PULL_MODES = {"rebase": ["--rebase"], "merge": ["--no-rebase", "--ff", "--no-edit"],
                   "ff": ["--no-rebase", "--ff-only"]}
 
-    def pull_rebases(self) -> bool:
-        """git 설정(pull.rebase)이 리베이스로 되어 있는지."""
-        return self._run("config", "--get", "pull.rebase", check=False).strip() not in ("", "false")
-
     def pull(self, mode="", on_progress=None):
         """mode: "rebase" / "merge" / "ff". 비우면 git 설정을 따른다."""
         # 커밋하지 않은 변경은 잠시 보관했다가 pull 뒤에 되돌린다(없으면 pull.rebase 설정에서 pull 이 거부된다)

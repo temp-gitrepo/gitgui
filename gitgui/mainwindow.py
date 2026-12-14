@@ -1703,8 +1703,8 @@ class MainWindow(QMainWindow):
                       tr("머지 — 원격 변경을 합치기(갈라졌으면 머지 커밋)"),
                       tr("fast-forward only — 갈라졌으면 받지 않고 멈추기")]
             last = self.settings.value("pull_mode", "")
-            if last not in modes:                   # 처음에는 git 설정을 따른다
-                last = "rebase" if self.client.pull_rebases() else "merge"
+            if last not in modes:                   # 처음에는 리베이스
+                last = "rebase"
             choice, ok = QInputDialog.getItem(self, "Pull", tr("Pull 방식:"), labels, modes.index(last), False)
             if not ok:
                 return
