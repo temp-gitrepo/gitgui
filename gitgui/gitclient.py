@@ -606,6 +606,8 @@ class GitClient:
     def discard(self, paths):
         """워킹트리 변경 되돌리기 (untracked 는 삭제)."""
         for p in paths:
+            if self._run("ls-files", "-u", "--", p, check=False).strip():
+                self._run("reset", "-q", "--", p)   # 충돌 상태는 먼저 풀어야 되돌릴 수 있다
             st = self._run("status", "--porcelain", "--", p, check=False)
             if st.startswith("??"):
                 try:
