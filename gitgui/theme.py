@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QStyleFactory
@@ -108,37 +110,50 @@ def c(key: str) -> str:
     return PALETTES[_name][key]
 
 
-# 그래프 선 색. 앞 8개는 고정이고, 그 뒤는 이미 쓴 색들과 가장 먼 색을 골라 늘린다(같은 색이 다시 나오지 않는다).
-_LANE_COLORS = ["#2f7bd6", "#2ca05a", "#c85b28", "#8a4fbd", "#c9a227", "#3aa8a8", "#c2417f", "#5b6b7a"]
-_LANE_POOL = [QColor.fromHsv(h, s, v).name() for s, v in ((200, 220), (150, 165), (235, 140), (115, 235))
-              for h in range(0, 360, 10)]
+# 그래프 선 색 150개. 앞 10개는 손으로 고른 뚜렷한 색, 나머지는 앞의 색들과 가장 먼 색을 차례로 골라 만든다.
+# 어느 선에 어느 색을 줄지는 models.build_graph 가 정한다(같이 보이는 선끼리는 멀리 떨어진 색).
+def _make_lane_colors(count: int = 150) -> list:
+    colors = ["#1f6fe0", "#f5820a", "#23963a", "#e0243a", "#8b45d6",
+              "#00b8d9", "#ff70c0", "#c9b400", "#8a5530", "#8c939d"]
+    pool = [QColor.fromHsv(h, s, v).name() for s, v in ((220, 230), (160, 185), (250, 170), (120, 225))
+            for h in range(0, 360, 5)]
+    # 밝은 화면·어두운 화면 모두에서 선이 보이는 밝기만 남긴다
+    pool = [p for p in dict.fromkeys(pool)
+            if p not in colors and 70 <= sum(w * x for w, x in zip((0.299, 0.587, 0.114), _rgb(p))) <= 180]
+    gap = {p: min(_color_distance(p, u) for u in colors) for p in pool}
+    while len(colors) < count:
+        pick = max(gap, key=gap.get)
+        del gap[pick]
+        colors.append(pick)
+        for p in gap:
+            gap[p] = min(gap[p], _color_distance(p, pick))
+    return colors
 
 
+@lru_cache(maxsize=None)
 def _rgb(name: str) -> tuple:
     q = QColor(name)
     return q.red(), q.green(), q.blue()
 
 
-def _color_distance(x: tuple, y: tuple) -> float:
+def _color_distance(a: str, b: str) -> float:
+    """눈에 보이는 색 차이의 근삿값."""
+    x, y = _rgb(a), _rgb(b)
     r = (x[0] + y[0]) / 2
     return (2 + r / 256) * (x[0] - y[0]) ** 2 + 4 * (x[1] - y[1]) ** 2 + (2 + (255 - r) / 256) * (x[2] - y[2]) ** 2
 
 
-# 후보 색마다 "이미 쓴 색 중 가장 가까운 것까지의 거리" — 색을 하나 쓸 때마다 갱신한다
-_lane_gap = {p: min(_color_distance(_rgb(p), _rgb(u)) for u in _LANE_COLORS) for p in _LANE_POOL}
+LANE_COLORS = _make_lane_colors()
+LANE_FAR = 150 ** 2   # 이 거리보다 가까우면 비슷한 색으로 본다
+
+
+@lru_cache(maxsize=None)
+def lane_distance(i: int, j: int) -> float:
+    return _color_distance(LANE_COLORS[i], LANE_COLORS[j])
 
 
 def lane_color(index: int) -> str:
-    """색 번호 -> 선 색. ponytail: 색 150개쯤을 넘으면 처음부터 다시 쓴다(눈으로 구분할 수 있는 한계를 이미 넘는다)."""
-    index %= 8 + len(_LANE_POOL)
-    while len(_LANE_COLORS) <= index:
-        pick = max(_lane_gap, key=_lane_gap.get)
-        del _lane_gap[pick]
-        _LANE_COLORS.append(pick)
-        rgb = _rgb(pick)
-        for p in _lane_gap:
-            _lane_gap[p] = min(_lane_gap[p], _color_distance(_rgb(p), rgb))
-    return _LANE_COLORS[index]
+    return LANE_COLORS[index % len(LANE_COLORS)]
 
 
 def qc(key: str) -> QColor:

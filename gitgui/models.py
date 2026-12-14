@@ -7,6 +7,7 @@ import datetime as _dt
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from .i18n import tr
+from .theme import LANE_COLORS, LANE_FAR, lane_distance
 from .widgets import _parse_refs, status_icon
 
 
@@ -19,7 +20,7 @@ def build_graph(commits: list) -> int:
       passthru      : 이 행을 세로로 통과하는 (노드와 무관한) 컬럼 목록
       child_lanes   : 위쪽(자식)에서 이 노드로 들어오는 컬럼 목록
       parent_lanes  : 이 노드에서 아래쪽(부모)으로 나가는 컬럼 목록
-      color         : 노드의 색 번호. 새 줄기가 시작되거나 다른 브랜치가 가리키는 커밋부터 새 번호를 쓴다
+      color         : 노드의 색 번호. 새 줄기가 시작되거나 다른 브랜치가 가리키는 커밋부터 색을 바꾼다
       colors_in/out : 이 행 위쪽/아래쪽 선의 {컬럼: 색 번호}
     반환값: 전체에서 사용된 최대 컬럼 수(+1) — 그래프 폭 계산용.
     """
@@ -27,12 +28,26 @@ def build_graph(commits: list) -> int:
     colors = {}         # colors[col] = 그 컬럼을 지나는 선의 색 번호
     names = {}          # names[col] = 그 선에 속한 브랜치 이름(원격 이름 접두어는 뗀다)
     max_idx = 0
-    used = 0            # 지금까지 나눠 준 색 수
+    unused = set(range(len(LANE_COLORS)))  # 아직 안 쓴 색. 다 쓰면 다시 채운다
+    recent = []         # 최근에 나눠 준 색 10개
+
+    wt_head = commits[0].parents[0] if commits and commits[0].hash == "" and commits[0].parents else ""
 
     def new_color():
-        nonlocal used
-        used += 1
-        return used - 1
+        """안 쓴 색을 색표 순서대로 주되, 열려 있는 선·최근에 쓴 색과 비슷하면 건너뛴다."""
+        if not unused:
+            unused.update(range(len(LANE_COLORS)))
+        # '작업 트리' 가상 행에서 HEAD 로 가는 선은 옅게 그려 색이 안 보이므로, 그 색은 쓰는 중으로 치지 않는다
+        near = {colors[i] for i, v in enumerate(lanes) if v is not None and v != wt_head and i in colors}
+        near.update(recent)
+        gap = {i: min((lane_distance(i, n) for n in near), default=LANE_FAR) for i in sorted(unused)}
+        pick = next((i for i, d in gap.items() if d >= LANE_FAR), None)
+        if pick is None:                    # 모두 비슷하면 그중 가장 먼 색
+            pick = max(gap, key=gap.get)
+        unused.discard(pick)
+        recent.append(pick)
+        del recent[:-10]
+        return pick
 
     def alloc():
         for idx, v in enumerate(lanes):
