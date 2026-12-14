@@ -19,12 +19,13 @@ def build_graph(commits: list) -> int:
       passthru      : 이 행을 세로로 통과하는 (노드와 무관한) 컬럼 목록
       child_lanes   : 위쪽(자식)에서 이 노드로 들어오는 컬럼 목록
       parent_lanes  : 이 노드에서 아래쪽(부모)으로 나가는 컬럼 목록
-      color         : 노드의 색 번호. 새 줄기가 시작되거나 브랜치가 가리키는 커밋부터 새 번호를 쓴다
+      color         : 노드의 색 번호. 새 줄기가 시작되거나 다른 브랜치가 가리키는 커밋부터 새 번호를 쓴다
       colors_in/out : 이 행 위쪽/아래쪽 선의 {컬럼: 색 번호}
     반환값: 전체에서 사용된 최대 컬럼 수(+1) — 그래프 폭 계산용.
     """
     lanes = []          # lanes[col] = 다음에 이 컬럼에서 만나길 기대하는 커밋 해시 (또는 None)
     colors = {}         # colors[col] = 그 컬럼을 지나는 선의 색 번호
+    names = {}          # names[col] = 그 선에 속한 브랜치 이름(원격 이름 접두어는 뗀다)
     max_idx = 0
     used = 0            # 지금까지 나눠 준 색 수
 
@@ -49,12 +50,18 @@ def build_graph(commits: list) -> int:
         c.child_lanes = [x for x in my if x != node]
 
         c.colors_in = dict(colors)
+        # origin/master 와 master 는 같은 브랜치라서 선 색이 바뀌면 안 된다
+        branches = {n.split("/", 1)[-1] if k == "remote" else n
+                    for n, k in _parse_refs(c.refs) if k not in ("tag", "remote_head") and n != "HEAD"}
+        line_names = names.get(node, set()) if my else set()
         if not c.hash:                          # '작업 트리' 가상 행은 색을 쓰지 않는다
             c.color = 0
-        elif not my or any(k != "tag" for _, k in _parse_refs(c.refs)):
+        elif not my or (branches and not branches & line_names):
             c.color = new_color()
+            line_names = branches
         else:
             c.color = colors[node]
+            line_names = line_names | branches
 
         # 2) 노드와 무관하게 위→아래로 지나가는 레인
         c.passthru = [i for i, v in enumerate(lanes)
@@ -74,10 +81,12 @@ def build_graph(commits: list) -> int:
                 col = node
                 lanes[node] = p
                 colors[node] = c.color
+                names[node] = line_names
             else:
                 col = alloc()
                 lanes[col] = p
                 colors[col] = c.color if pi == 0 else new_color()
+                names[col] = line_names if pi == 0 else set()
             if col not in c.parent_lanes:
                 c.parent_lanes.append(col)
         # 첫 번째 부모로 가는 선은 내 색, 병합해 온 부모로 가는 선은 그쪽 줄기의 색
