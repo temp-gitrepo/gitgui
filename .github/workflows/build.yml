@@ -31,4 +31,26 @@ jobs:
         run: |
           $zip = "GitGui-$env:GITHUB_REF_NAME-windows.zip"
           Compress-Archive -Path dist/GitGui -DestinationPath $zip
-          gh release create $env:GITHUB_REF_NAME $zip --title "GitGui $env:GITHUB_REF_NAME" --notes "윈도우용. 압축을 풀고 GitGui.exe 를 실행합니다. git 이 설치되어 있어야 합니다. 코드 서명은 아직 없습니다."
+          gh release create $env:GITHUB_REF_NAME $zip --title "GitGui $env:GITHUB_REF_NAME" --notes "윈도우: zip 을 풀고 GitGui.exe 를 실행합니다. git 이 설치되어 있어야 합니다. 코드 서명은 아직 없습니다. 우분투 14.04 이상(64비트): sudo dpkg -i gitgui_*_amd64.deb"
+
+  ubuntu:
+    needs: windows          # 릴리즈를 윈도우 작업이 만든 뒤에 파일을 더한다
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo bash tools/build_deb.sh
+      - name: 깨끗한 14.04 에서 설치하고 켜지는지 확인
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:14.04 bash -c '
+            dpkg -i /dist/*.deb || exit 1
+            QT_QPA_PLATFORM=offscreen timeout 10 gitgui /tmp
+            [ $? -eq 124 ]'   # 10초 동안 켜져 있으면 timeout 이 124 를 돌려준다
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitGui-ubuntu-deb
+          path: dist/*.deb
+          if-no-files-found: error
+      - if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*.deb

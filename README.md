@@ -58,6 +58,7 @@ sudo dpkg -r gitgui                 # 삭제
 - git 은 담아 간 2.25 를 쓰고, ssh·인증서·설정(`~/.gitconfig`)은 14.04 의 것을 쓴다.
 - 만들기(윈도우): `setup\windows\build_deb.bat` 더블클릭 → `dist/gitgui_<버전>_amd64.deb`. WSL 우분투가 없으면 설치부터 한다(관리자 확인 창, 처음에는 재부팅이 필요할 수 있다).
 - 만들기(우분투): `sudo bash tools/build_deb.sh`.
+- 만들기(GitHub): `v` 태그를 올리면 Actions 가 윈도우 zip 과 함께 `.deb` 를 릴리즈에 올린다. 내 PC 에 WSL 이 없어도 된다.
 - 깨끗한 14.04 chroot(커널은 WSL 의 것)에서 설치·실행·git 동작을 확인했다. 14.04 실기에서는 아직 시험하지 못했다.
 
 ## 언어 (English / 한국어)
