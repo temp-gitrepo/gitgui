@@ -557,12 +557,17 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------- repo open
     def choose_repo(self):
-        """폴더를 골라 연다. git 저장소가 아니면 그 자리에 새로 만들지 묻는다."""
+        """폴더를 골라 연다. 저장소가 아니면 아래에서 저장소를 찾고, 없으면 새로 만들지 묻는다."""
         d = QFileDialog.getExistingDirectory(self, tr("Git 저장소 폴더 선택(없으면 새로 만듦)"),
                                              self.settings.value("last_repo", os.getcwd()))
         if not d:
             return
         if not GitClient.find_repo(d):
+            if os.path.exists(os.path.join(d, ".git")):     # 저장소인데 git 이 거부함 — 새로 만들면 안 된다
+                self.open_repo(d)                           # git 의 오류 내용을 보여 준다
+                return
+            if self._search_repos(d):                       # 상위 폴더를 고른 경우
+                return
             if QMessageBox.question(self, tr("새 저장소"),
                                     tr(f"Git 저장소가 아닙니다:\n{d}\n\n여기에 새 저장소를 만들까요(git init)?")
                                     ) != QMessageBox.Yes:
@@ -586,10 +591,13 @@ class MainWindow(QMainWindow):
         self._async(lambda on_progress=None: GitClient.clone(url, dest, on_progress=on_progress),
                     tr("클론"), on_ok=lambda: self.open_repo(dest))
 
-    def _search_repos(self):
-        root = QFileDialog.getExistingDirectory(self, tr("저장소를 찾을 상위 폴더"), os.path.expanduser("~"))
+    def _search_repos(self, root: str = "") -> bool:
+        """root(없으면 고르게 함) 아래의 저장소를 찾아 목록에 넣는다. root 를 받은 경우(열기 버튼)는 하나를 연다.
+        반환값: 찾았거나 사용자가 멈췄는지(False 면 아래에 저장소가 없다)."""
+        opening = bool(root)
+        root = root or QFileDialog.getExistingDirectory(self, tr("저장소를 찾을 상위 폴더"), os.path.expanduser("~"))
         if not root:
-            return
+            return True
         # 폴더를 훑는 동안 진행 팝업(찾은 개수 + 지금 보는 폴더, 취소 버튼)을 바로 띄운다.
         ok, found = run_blocking(
             self, lambda on_step, is_cancelled: GitClient.find_repos(
@@ -598,21 +606,29 @@ class MainWindow(QMainWindow):
         if not ok:
             if found != str(Cancelled()):
                 QMessageBox.critical(self, tr("저장소 찾기 실패"), found)
-            return
+            return True
+        if opening and not found:
+            return False
+        if opening and len(found) == 1:
+            self.open_repo(found[0])
+            return True
         known = {self._pkey(p) for p in self._recent_repos()} | \
             {self._pkey(q) for ps in self._repo_groups().values() for q in ps}
         new = [p for p in found if self._pkey(p) not in known]
         if not new:
             QMessageBox.information(self, tr("저장소 찾기"), tr("새로 추가할 저장소를 찾지 못했습니다."))
-            return
+            return True
         dlg = CheckListDialog(self, tr("저장소 찾기"), tr(f"{root} 아래에서 찾은 저장소({len(new)}개) — 목록에 추가할 것:"), new)
         if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
+            return True
         recents = dlg.checked_items() + self._recent_repos()
         self._set("recent_repos", recents[:max(self.MAX_RECENT, len(dlg.checked_items()))])
         # 새로 등록한 저장소만 상태를 읽는다 — "3/12  저장소이름" 진행 팝업이 뜬다.
         self._populate_repo_list(self._recent_repos(), current=self.client.workdir if self.client else "",
                                  use_cache=True)
+        if opening and dlg.checked_items():
+            self.open_repo(dlg.checked_items()[0])
+        return True
 
     def _close_repo(self):
         """현재 저장소를 닫고 빈 화면으로(목록에는 남김)."""
@@ -741,7 +757,8 @@ class MainWindow(QMainWindow):
             return
         if not top:
             if not silent:
-                QMessageBox.warning(self, tr("저장소 아님"), tr(f"Git 저장소가 아닙니다:\n{path}"))
+                QMessageBox.warning(self, tr("저장소 아님"), tr(f"Git 저장소가 아닙니다:\n{path}")
+                                    + "\n\n" + GitClient.repo_error(path))
             return
         self.client = GitClient(top)
         # 브랜치 체크박스 필터는 ref 이름(예: "refs/heads/master")으로 저장되는데,
@@ -1650,7 +1667,13 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.critical(self, tr("git 오류"), msg)
         self.refresh()
+        self._show_notice()
         return ok
+
+    def _show_notice(self):
+        if self.client and self.client.notice:
+            notice, self.client.notice = self.client.notice, ""
+            QMessageBox.information(self, "GitGui", notice)
 
     # --------------------------------------------------------- 진행 중 작업 배너
     def _op_continue(self):
@@ -1688,6 +1711,7 @@ class MainWindow(QMainWindow):
         elif msg.strip():
             self.statusBar().showMessage(f"{label}: {msg.strip().splitlines()[-1]}", 5000)
         self.refresh()
+        self._show_notice()
 
     def do_fetch(self):
         if self.client:

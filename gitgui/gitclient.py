@@ -125,6 +125,7 @@ class GitClient:
     last_command = ""
 
     def __init__(self, workdir: str):
+        self.notice = ""    # 성공했지만 사용자에게 알려야 하는 말(화면이 보여 주고 비운다)
         self.workdir = os.path.abspath(workdir)
 
     # ------------------------------------------------------------------ core
@@ -193,6 +194,14 @@ class GitClient:
         except FileNotFoundError:
             raise
         return None
+
+    @staticmethod
+    def repo_error(path: str) -> str:
+        """find_repo 가 실패한 이유(git 이 낸 오류 그대로)."""
+        return subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
+        ).stderr.strip()
 
     # ------------------------------------------------------ 저장소 만들기/찾기
     @staticmethod
@@ -712,6 +721,25 @@ class GitClient:
         return self._run("log", "-1", "--pretty=%B", rev, "--", check=False).rstrip("\n")
 
     # ------------------------------------------------------------ branches
+    def _restore_binary_conflicts(self) -> bool:
+        """보관한 변경을 되돌리다 난 충돌 중 바이너리는 합칠 수 없으므로 내 파일(보관본)을 그대로 쓴다.
+        반환값: 손대야 할 충돌이 남았는지. 보관본은 stash 목록에 그대로 둔다."""
+        unmerged = lambda: self._run("diff", "--name-only", "-z", "--diff-filter=U", check=False).split("\0")
+        restored = []
+        for path in filter(None, unmerged()):
+            if not self._run("diff", "--numstat", "HEAD", "refs/stash", "--", path, check=False).startswith("-\t-"):
+                continue
+            try:
+                self._run("checkout", "--theirs", "--", path)
+            except GitError:        # 한쪽에서 지운 파일 등은 사람이 고른다
+                continue
+            self._run("reset", "-q", "--", path)
+            restored.append(path)
+        if restored:
+            self.notice = tr("바이너리 파일은 합칠 수 없어 작업하던 내 파일을 그대로 두었습니다. 옮겨 온 브랜치의 파일이 필요하면 "
+                             "'되돌리기'를 하세요. 보관본은 stash 목록에도 남아 있습니다.") + "\n\n" + "\n".join(restored)
+        return any(unmerged())
+
     def _checkout_keeping_changes(self, *args):
         """체크아웃한다. 커밋하지 않은 변경 때문에 거부되면 보관 → 체크아웃 → 되돌리기."""
         try:
@@ -735,6 +763,9 @@ class GitClient:
                     raise
                 self._run("stash", "pop")
         except GitError as e:
+            if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip() \
+                    and not self._restore_binary_conflicts():
+                return out
             raise GitError(["stash", "pop"], 1, "", tr("체크아웃은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n"
                            "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.") + "\n\n" + str(e))
         return out
@@ -867,7 +898,8 @@ class GitClient:
         args += self.PULL_MODES.get(mode, [])
         out = self._run_streaming(*args, on_progress=on_progress)
         # 되돌리다 충돌이 나도 git 은 성공으로 끝내므로 직접 확인해 알린다
-        if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip():
+        if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip() \
+                and self._restore_binary_conflicts():
             raise GitError(args, 1, "", tr("Pull 은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 충돌이 났습니다.\n"
                                            "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에도 남아 있습니다."))
         return out
