@@ -26,13 +26,6 @@ from .i18n import tr
 from . import theme
 from .gitclient import GitError
 
-# 레인 색상(8색 순환)
-LANE_COLORS = [
-    "#2f7bd6", "#2ca05a", "#c85b28", "#8a4fbd", "#c9a227",
-    "#3aa8a8", "#c2417f", "#5b6b7a",
-]
-
-
 # 파일 상태 코드 -> (배경색, 기호). +(추가)/−(삭제)처럼 기호로도 구분되게 한다.
 _FILE_STATUS_STYLE = {
     "A": (theme.ICON["green"], "+"), "D": (theme.ICON["red"], "−"), "M": (theme.ICON["orange"], "M"),
@@ -1539,7 +1532,7 @@ class GraphDelegate(QStyledItemDelegate):
             return cx0 + col * self.COL_W + self.COL_W / 2
 
         def color(index):
-            c = QColor(LANE_COLORS[index % len(LANE_COLORS)])
+            c = QColor(theme.lane_color(index))
             if self.highlight:
                 c.setAlpha(60)   # 강조 중에는 다른 선을 흐리게
             return c

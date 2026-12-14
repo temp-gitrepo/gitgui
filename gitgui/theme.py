@@ -108,6 +108,39 @@ def c(key: str) -> str:
     return PALETTES[_name][key]
 
 
+# 그래프 선 색. 앞 8개는 고정이고, 그 뒤는 이미 쓴 색들과 가장 먼 색을 골라 늘린다(같은 색이 다시 나오지 않는다).
+_LANE_COLORS = ["#2f7bd6", "#2ca05a", "#c85b28", "#8a4fbd", "#c9a227", "#3aa8a8", "#c2417f", "#5b6b7a"]
+_LANE_POOL = [QColor.fromHsv(h, s, v).name() for s, v in ((200, 220), (150, 165), (235, 140), (115, 235))
+              for h in range(0, 360, 10)]
+
+
+def _rgb(name: str) -> tuple:
+    q = QColor(name)
+    return q.red(), q.green(), q.blue()
+
+
+def _color_distance(x: tuple, y: tuple) -> float:
+    r = (x[0] + y[0]) / 2
+    return (2 + r / 256) * (x[0] - y[0]) ** 2 + 4 * (x[1] - y[1]) ** 2 + (2 + (255 - r) / 256) * (x[2] - y[2]) ** 2
+
+
+# 후보 색마다 "이미 쓴 색 중 가장 가까운 것까지의 거리" — 색을 하나 쓸 때마다 갱신한다
+_lane_gap = {p: min(_color_distance(_rgb(p), _rgb(u)) for u in _LANE_COLORS) for p in _LANE_POOL}
+
+
+def lane_color(index: int) -> str:
+    """색 번호 -> 선 색. ponytail: 색 150개쯤을 넘으면 처음부터 다시 쓴다(눈으로 구분할 수 있는 한계를 이미 넘는다)."""
+    index %= 8 + len(_LANE_POOL)
+    while len(_LANE_COLORS) <= index:
+        pick = max(_lane_gap, key=_lane_gap.get)
+        del _lane_gap[pick]
+        _LANE_COLORS.append(pick)
+        rgb = _rgb(pick)
+        for p in _lane_gap:
+            _lane_gap[p] = min(_lane_gap[p], _color_distance(_rgb(p), rgb))
+    return _LANE_COLORS[index]
+
+
 def qc(key: str) -> QColor:
     return QColor(c(key))
 
