@@ -140,7 +140,7 @@ python tools/build_exe.py
 
 ## 내려받아 쓰기(윈도우)
 
-1. 이 저장소의 Releases 에서 `GitGui-v1.3-windows.exe` 를 받습니다. (v1.0 릴리즈는 zip 입니다. exe 하나짜리는 다음 버전부터입니다.)
+1. 이 저장소의 Releases 에서 `GitGui-v1.4-windows.exe` 를 받습니다. (v1.0 릴리즈는 zip 입니다. exe 하나짜리는 다음 버전부터입니다.)
 2. 받은 exe 를 실행합니다. PC 에 git 이 설치돼 있어야 합니다.
 3. 코드 서명이 없어 처음에 윈도우 경고가 뜰 수 있습니다. "추가 정보 → 실행"을 누릅니다.
 
