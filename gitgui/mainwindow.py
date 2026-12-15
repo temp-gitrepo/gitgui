@@ -2,7 +2,6 @@
 """메인 윈도우 — 3분할 레이아웃."""
 from __future__ import annotations
 
-import datetime as _dt
 import html
 import json
 import os
@@ -12,7 +11,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon,
                            QKeySequence, QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
@@ -29,7 +28,7 @@ from .i18n import tr
 from . import theme
 from .gitclient import (Cancelled, Commit, GitClient, GitError,
                         read_text_file, save_text_file)
-from .models import FileChangeModel, LogModel, mark_branch
+from .models import FileChangeModel, LogModel, mark_branch, fmt_when
 from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictResolveDialog,
                       DiffPanel, GitignoreDialog, GraphDelegate, InteractiveRebaseDialog,
                       ProgressDialog, RemoteManagerDialog, RepoListWidget, RepoSettingsDialog, TextDialog,
@@ -51,6 +50,7 @@ class MainWindow(QMainWindow):
         self._check_clicked = False
         self._current_commit: str | None = None   # 우측 파일 패널이 보여주는 커밋 해시
         self._wt_diff = None   # 아래 패널에 보이는 작업 트리 파일 (목록, 경로)
+        self._shown_stashes: dict = {}   # 화면에 보인 stash 번호 -> 커밋 해시
         self._current_op: str = ""   # 진행 중인 merge/rebase/cherry-pick ("" 면 없음)
 
         self._apply_theme(self.settings.value("theme", "light"))
@@ -550,6 +550,7 @@ class MainWindow(QMainWindow):
         m = self.apply_stash_act.menu()
         m.clear()
         stashes = self.client.stashes() if self.client else []
+        self._shown_stashes = self.client.stash_ids() if stashes else {}
         if not stashes:
             m.addAction(tr("(스태시 없음)")).setEnabled(False)
         for ref, msg in stashes:
@@ -561,6 +562,7 @@ class MainWindow(QMainWindow):
         if not self.client:
             return
         stashes = self.client.stashes()
+        self._shown_stashes = self.client.stash_ids()
         if not stashes:
             self.statusBar().showMessage(tr("적용할 스태시가 없습니다"), 3000)
             return
@@ -574,6 +576,10 @@ class MainWindow(QMainWindow):
             "drop": (tr("스태시 삭제"), tr(f"이 스태시를 삭제할까요? 되돌리기 어렵습니다.\n{ref}  {msg}")),
         }[action]
         if QMessageBox.question(self, title, question) != QMessageBox.Yes:
+            return
+        if self.client.stash_ids().get(ref) != self._shown_stashes.get(ref):
+            QMessageBox.warning(self, title, tr("스태시 목록이 그사이 바뀌었습니다. 새 목록에서 다시 고르세요."))
+            self.refresh()
             return
         if action == "drop":
             self._do(lambda: self.client.stash_drop(ref))
@@ -674,6 +680,9 @@ class MainWindow(QMainWindow):
     def _clear_views(self):
         """저장소 내용을 보여 주는 칸을 모두 비운다."""
         self._current_commit, self._wt_diff = None, None
+        if self.amend_cb.isChecked():      # 다른 저장소의 마지막 커밋을 앞 저장소의 메시지로 고치지 않게
+            self.amend_cb.setChecked(False)
+            self.commit_msg.clear()
         for m in (self.unstaged_model, self.staged_model, self.commit_files_model):
             m.set_items([])
         self.log_model.set_commits([])
@@ -1375,6 +1384,7 @@ class MainWindow(QMainWindow):
                     it.setCheckState(0, Qt.Checked if checked else Qt.Unchecked)
             for kind in ("local", "remote"):
                 self._update_root_checkstate(roots[kind])
+            self._shown_stashes = self.client.stash_ids() if stashes else {}
             for ref, subject in stashes:
                 it = QTreeWidgetItem(stash_root, [f"{ref}: {subject}"])
                 it.setData(0, Qt.UserRole, ("stash", ref))
@@ -1532,16 +1542,27 @@ class MainWindow(QMainWindow):
     def commit_selected(self, view=None):
         """목록(변경됨 또는 스테이지됨)에서 고른 파일만 바로 커밋한다(메시지를 묻고, 다른 스테이지 파일은 건드리지 않음)."""
         view = view or self.unstaged_view
-        paths = view.model().paths(self._selected_rows(view))
+        rows = self._selected_rows(view)
+        paths = view.model().paths(rows)
         if not paths:
             return
+        # 이름 바꾸기는 옛 이름도 함께 커밋해야 삭제가 남지 않는다
+        olds = [fc.orig_path for fc in map(view.model().item_at, rows) if fc and fc.orig_path]
+        if view is self.staged_view:
+            partial = [p for p in paths if p in set(self.unstaged_model.paths(range(self.unstaged_model.rowCount())))]
+            if partial and QMessageBox.question(
+                    self, tr("선택한 파일 커밋"),
+                    tr("다음 파일은 스테이지하지 않은 변경도 있습니다. 여기서 커밋하면 그 변경까지 모두 들어갑니다.\n"
+                       "스테이지한 부분만 커밋하려면 아래의 '커밋' 버튼을 쓰세요. 그래도 계속할까요?")
+                    + "\n\n" + self._names(partial), QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         msg, ok = QInputDialog.getMultiLineText(
             self, tr("선택한 파일 커밋"), tr(f"커밋 메시지 (파일 {len(paths)}개):\n") + "\n".join(paths[:8]) +
             ("\n…" if len(paths) > 8 else ""), self.commit_msg.toPlainText())
         msg = msg.strip()
         if not ok or not msg:
             return
-        if self._do(lambda: self.client.commit_paths(msg, paths), tr("커밋")):
+        if self._do(lambda: self.client.commit_paths(msg, paths + olds), tr("커밋")):
             self.commit_msg.clear()
 
     @staticmethod
@@ -1550,13 +1571,34 @@ class MainWindow(QMainWindow):
         more = len(paths) - 20
         return "\n".join(paths[:20]) + ("\n" + tr(f"… 외 {more}개") if more > 0 else "")
 
+    def _loss_note(self, paths) -> str:
+        """확인 창에 덧붙일 말: 새 파일은 영구 삭제되고, 폴더 안의 무시 파일도 함께 지워진다."""
+        new, ignored = self.client.files_to_delete(paths)
+        text = ""
+        if new:
+            text += "\n\n" + tr("새 파일은 영구 삭제되어 되살릴 수 없습니다:") + "\n" + self._names(new)
+        if ignored:
+            text += "\n\n" + tr(".gitignore 로 무시하던 파일도 함께 지워집니다:") + "\n" + self._names(ignored)
+        return text
+
+    def _really_delete(self, names) -> bool:
+        """파일이 디스크에서 지워지기 직전에 한 번 더 묻는다. 기본 버튼은 "아니오"."""
+        return QMessageBox.question(
+            self, tr("정말 삭제"),
+            tr(f"정말 삭제할까요? {len(names)}개 항목이 디스크에서 영구히 지워지며 되살릴 수 없습니다.")
+            + "\n\n" + self._names(names), QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
     def discard_selected(self):
         paths = self.unstaged_model.paths(self._selected_rows(self.unstaged_view))
         if not paths:
             return
         if QMessageBox.question(self, tr("되돌리기"),
                                 tr("선택한 파일의 변경을 버립니다. 계속할까요?\n\n") + self._names(paths)
+                                + self._loss_note(paths), QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                                 ) != QMessageBox.Yes:
+            return
+        new = self.client.files_to_delete(paths)[0]
+        if new and not self._really_delete(new):
             return
         self._do(lambda: self.client.discard(paths))
 
@@ -1593,6 +1635,10 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         content = dlg.resolved_text()      # 창의 글은 화면 스레드에서 읽는다
+        if re.search(r"^(<{7}|>{7})( |$)", content, re.M) and QMessageBox.question(
+                self, tr("충돌 해결"), tr("충돌 표시(<<<<<<<)가 남아 있습니다. 그대로 해결된 것으로 할까요?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         self._do(lambda: self.client.resolve_conflict(path, content))
 
     def _choose_side(self, path, deleted: bool):
@@ -1724,7 +1770,10 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self, tr("삭제"),
                                 tr("선택한 파일을 디스크에서 지웁니다. 되돌릴 수 없습니다. 계속할까요?\n\n") +
-                                self._names(paths)) != QMessageBox.Yes:
+                                self._names(paths) + self._loss_note(paths), QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
+            return
+        if not self._really_delete(paths):
             return
         self._do(lambda: self.client.delete_files(paths), tr("삭제"))
 
@@ -1815,10 +1864,17 @@ class MainWindow(QMainWindow):
         self._do(lambda: self.client.operation_continue(self._current_op))
 
     def _op_skip(self):
+        if QMessageBox.question(
+                self, tr("건너뛰기"),
+                tr("지금 적용하던 커밋을 버리고 다음으로 넘어갑니다. 그 커밋의 변경과 해결하던 내용은 결과에서 빠집니다. 계속할까요?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         self._do(lambda: self.client.operation_skip(self._current_op))
 
     def _op_abort(self):
-        if QMessageBox.question(self, tr("중단"), tr(f"{self._current_op} 을(를) 중단할까요?")) != QMessageBox.Yes:
+        if QMessageBox.question(self, tr("중단"), tr(f"{self._current_op} 을(를) 중단할까요?") + "\n\n"
+                                + tr("지금까지 충돌을 해결하며 고친 내용은 사라집니다."),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self._do(lambda: self.client.operation_abort(self._current_op))
 
@@ -1827,12 +1883,13 @@ class MainWindow(QMainWindow):
         """fn(on_progress=...) 을 백그라운드로 돌리며 진행 상황 창을 띄운다.
         on_ok: 성공했을 때 UI 스레드에서 이어서 할 일(예: 클론한 저장소 열기)."""
         self.status_label.setText(f"{label}…")
-        dlg = ProgressDialog(self, label)
+        # 모달: 작업 중에 저장소 바꾸기·체크아웃·되돌리기·종료가 끼어들지 못하게
+        dlg = ProgressDialog(self, label, modal=True)
         dlg.show()
         self._progress_dlg = dlg   # GC 로 바로 사라지지 않게 붙잡아 둠
 
         def _done(ok, msg):
-            dlg.close()
+            dlg.finish()
             self._progress_dlg = None
             self._async_done(ok, msg, label)
             if ok and on_ok:
@@ -1918,9 +1975,11 @@ class MainWindow(QMainWindow):
 
         mode = self._pull_mode()     # 설정은 화면 스레드에서 읽는다
 
+        client = self.client      # Pull 과 Push 가 같은 저장소에서 돌게
+
         def run(on_progress=None):
-            out = self.client.pull(mode, on_progress=on_progress)
-            return (out or "") + (self.client.push(on_progress=on_progress) or "")
+            out = client.pull(mode, on_progress=on_progress)
+            return (out or "") + (client.push(on_progress=on_progress) or "")
         self._async(run, "Sync")
 
     def do_force_push(self):
@@ -1933,7 +1992,8 @@ class MainWindow(QMainWindow):
         if QMessageBox.warning(
                 self, tr("강제 Push"),
                 tr(f"원격 '{st.upstream or st.branch}' 을(를) 로컬 '{st.branch}' 로 덮어씁니다.\n"
-                "(--force-with-lease: 그 사이 다른 사람이 올린 커밋이 있으면 거부됨)\n\n계속할까요?"),
+                "(--force-with-lease: 그 사이 다른 사람이 올린 커밋이 있으면 거부됨)\n\n계속할까요?")
+                + ("\n\n" + tr(f"주의: 원격에만 있는 커밋 {st.behind}개가 사라집니다.") if st.behind else ""),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self._async(lambda on_progress=None: self.client.push(force=True, on_progress=on_progress), tr("강제 Push"))
@@ -2201,18 +2261,29 @@ class MainWindow(QMainWindow):
             if name:
                 self._rebase_onto(name)
 
+    def _branch_for_upstream(self) -> str:
+        """업스트림을 걸 수 있는 현재 브랜치. 분리된 HEAD 면 알리고 빈 문자열."""
+        branch = self.client.status().branch
+        if branch == "(detached)":
+            QMessageBox.information(self, tr("업스트림"), tr("분리된 HEAD 에는 업스트림을 걸 수 없습니다. 브랜치를 먼저 체크아웃하세요."))
+            return ""
+        return branch
+
     def _set_upstream(self):
         if not self.client:
             return
-        branch = self.client.status().branch
+        branch = self._branch_for_upstream()
+        if not branch:
+            return
         up = self._pick(tr("업스트림 설정"), tr(f"'{branch}' 가 따라갈 원격 브랜치:"), self._ref_names("remote"))
         if up:
             self._do(lambda: self.client.set_upstream(branch, up))
 
     def _unset_upstream(self):
         if self.client:
-            branch = self.client.status().branch
-            self._do(lambda: self.client.unset_upstream(branch))
+            branch = self._branch_for_upstream()
+            if branch:
+                self._do(lambda: self.client.unset_upstream(branch))
 
     def _delete_tag(self):
         if self.client:
@@ -2274,7 +2345,8 @@ class MainWindow(QMainWindow):
         if QMessageBox.warning(self, tr("추적 안 되는 파일 정리"),
                                tr("다음 파일/폴더를 디스크에서 영구 삭제합니다(휴지통으로 가지 않음):\n\n")
                                + "\n".join(targets[:40]) + ("\n…" if len(targets) > 40 else ""),
-                               QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                               QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes \
+                and self._really_delete(targets):
             self._do(self.client.clean)
 
     def _undo_last_commit(self):
@@ -2358,6 +2430,7 @@ class MainWindow(QMainWindow):
             self._current_commit = None
             self.right_stack.setCurrentWidget(self.worktree_page)
             return
+        self._enable_head_actions(c)
         self._current_commit = c.hash
         self._wt_diff = None
         self.right_stack.setCurrentWidget(self.commit_page)
@@ -2376,7 +2449,7 @@ class MainWindow(QMainWindow):
         줄 맞춰 정렬) + 아래에 제목·본문 전체 메시지."""
         self.commit_avatar.setPixmap(avatar_pixmap(c.author_name, 56))
         muted = theme.c("text_muted")
-        when =_dt.datetime.fromtimestamp(c.when).strftime("%Y-%m-%d %H:%M") if c.when else "?"
+        when = fmt_when(c.when) if c.when else "?"
         parents = ", ".join(
             f'<a href="{p}">{p[:9]}</a>' for p in c.parents) or tr("(없음 — 첫 커밋)")
         children = self._children_of(c.hash)
@@ -2467,15 +2540,13 @@ class MainWindow(QMainWindow):
         c = self.log_model.commit_at(rows[0])
         if not c or not c.hash:
             return
-        is_head = c.hash == self.client.head_hash()
+        self._enable_head_actions(c)
         menu = QMenu(self)
         for item in self._commit_actions:
             if item is None:
                 menu.addSeparator()
                 continue
-            act, only_head = item
-            act.setEnabled(not only_head or is_head)
-            menu.addAction(act)
+            menu.addAction(item[0])
         # 이 커밋에 붙은 브랜치 삭제(브랜치마다 한 줄). 지금 체크아웃된 브랜치(HEAD)와
         # origin/HEAD 별칭은 지울 수 없으니 뺀다.
         branches = [(n, k) for n, k in _parse_refs(c.refs) if k in ("local", "remote")]
@@ -2486,6 +2557,13 @@ class MainWindow(QMainWindow):
                 label = tr(f"{n} (로컬)…") if k == "local" else tr(f"{n} (원격)…")
                 sub.addAction(label, lambda n=n, k=k: self._delete_branch(n, k))
         menu.exec(self.log_view.viewport().mapToGlobal(pos))
+
+    def _enable_head_actions(self, c: Commit):
+        """HEAD 커밋 전용 동작은 고른 커밋에 맞춰 켜고 끈다(단축키는 메뉴를 열지 않고도 눌린다)."""
+        is_head = c.hash == self.client.head_hash()
+        for item in self._commit_actions:
+            if item and item[1]:
+                item[0].setEnabled(is_head)
 
     def _build_commit_actions(self):
         """커밋(그래프 행) 작업 목록. 우클릭 메뉴와 단축키가 같은 QAction 을 공유한다
@@ -2698,6 +2776,10 @@ class MainWindow(QMainWindow):
             self._set(f"layout/{key}", widget.saveState())
 
     def closeEvent(self, e):
+        if any(t.isRunning() for t in self.findChildren(QThread)):   # 끊으면 git 이 중간에 멈춘다
+            self.statusBar().showMessage(tr("작업이 끝난 뒤에 닫으세요."), 5000)
+            e.ignore()
+            return
         self._set("geometry", self.saveGeometry())
         self._save_layout()
         super().closeEvent(e)

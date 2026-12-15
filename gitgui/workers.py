@@ -10,10 +10,27 @@ from __future__ import annotations
 
 import threading
 
-from PySide6.QtCore import QEventLoop, QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QThread, QTimer, Signal
+from PySide6.QtWidgets import QApplication
 
 from . import splash
 from .i18n import tr
+
+
+class _InputBlock(QObject):
+    """진행 팝업이 뜨기 전(0.3초) 동안의 클릭·키·닫기를 버린다. 그 틈에 다른 git 작업이 겹치지 않게."""
+
+    _BLOCKED = {QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.KeyPress, QEvent.Shortcut,
+                QEvent.ShortcutOverride, QEvent.ContextMenu, QEvent.Drop, QEvent.Close}
+
+    def eventFilter(self, obj, e):
+        if e.type() not in self._BLOCKED:
+            return False
+        if e.type() == QEvent.ShortcutOverride:
+            e.accept()      # 단축키로 넘어가지 않게
+        elif e.type() == QEvent.Close:
+            e.ignore()
+        return True
 
 
 class GitTask(QObject):
@@ -142,7 +159,14 @@ def run_blocking(parent, fn, label, *, delay_ms=300, cancelable=False,
     loop = QEventLoop(parent)
     timer = QTimer(parent)
     timer.setSingleShot(True)
-    timer.timeout.connect(dlg.show)
+    block = _InputBlock()
+    app = QApplication.instance()
+
+    def _show():
+        app.removeEventFilter(block)   # 팝업이 뜨면 모달이 막아 준다(취소 버튼은 눌려야 한다)
+        dlg.show()
+
+    timer.timeout.connect(_show)
 
     def _done(ok, msg):
         result["ok"], result["msg"] = ok, msg
@@ -160,7 +184,9 @@ def run_blocking(parent, fn, label, *, delay_ms=300, cancelable=False,
     if not starting:
         timer.start(delay_ms)
     if "ok" not in result:
+        app.installEventFilter(block)
         loop.exec()
+        app.removeEventFilter(block)
     dlg.deleteLater()
     timer.deleteLater()
     loop.deleteLater()

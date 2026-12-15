@@ -147,6 +147,14 @@ def mark_branch(commits: list, tip: str) -> bool:
 
 
 # -------------------------------------------------------------- log model
+def fmt_when(when) -> str:
+    """커밋 시각. 1970년 전이거나 범위를 넘는 값은 윈도우에서 예외가 나므로 "?" 로 보여 준다."""
+    try:
+        return _dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return "?"
+
+
 class LogModel(QAbstractTableModel):
     COLS = [tr("그래프 / 메시지"), tr("작성자"), tr("날짜"), tr("커밋")]
 
@@ -189,7 +197,7 @@ class LogModel(QAbstractTableModel):
             if col == 1:
                 return c.author_name
             if col == 2:
-                return _dt.datetime.fromtimestamp(c.when).strftime("%Y-%m-%d %H:%M")
+                return fmt_when(c.when)
             if col == 3:
                 return c.short
         if role == Qt.UserRole:

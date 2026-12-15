@@ -2,6 +2,21 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "정말 Push 하시겠습니까?\n({} → {}/{})": "Really Push?\n({} → {}/{})",
+    "업스트림": "Upstream",
+    "분리된 HEAD 에는 업스트림을 걸 수 없습니다. 브랜치를 먼저 체크아웃하세요.": "A detached HEAD cannot have an upstream. Check out a branch first.",
+    "작업이 끝난 뒤에 닫으세요.": "Close after the running task finishes.",
+    "정말 삭제": "Really delete",
+    "정말 삭제할까요? {}개 항목이 디스크에서 영구히 지워지며 되살릴 수 없습니다.": "Really delete? {} item(s) will be permanently removed from disk and cannot be recovered.",
+    "받으면 git 이 모르는 내 파일이 덮어써져서 멈췄습니다. 파일을 옮긴 뒤 다시 하세요.": "Stopped: pulling would overwrite your files that git does not track. Move them and try again.",
+    "새 파일은 영구 삭제되어 되살릴 수 없습니다:": "New files are permanently deleted and cannot be recovered:",
+    ".gitignore 로 무시하던 파일도 함께 지워집니다:": "Files ignored by .gitignore are deleted too:",
+    "스태시 목록이 그사이 바뀌었습니다. 새 목록에서 다시 고르세요.": "The stash list has changed. Choose again from the new list.",
+    "지금 적용하던 커밋을 버리고 다음으로 넘어갑니다. 그 커밋의 변경과 해결하던 내용은 결과에서 빠집니다. 계속할까요?": "This drops the commit being applied and moves on. Its changes and your conflict resolution are left out. Continue?",
+    "지금까지 충돌을 해결하며 고친 내용은 사라집니다.": "Edits you made while resolving conflicts will be lost.",
+    "주의: 원격에만 있는 커밋 {}개가 사라집니다.": "Warning: {} commit(s) that exist only on the remote will be lost.",
+    "다음 파일은 스테이지하지 않은 변경도 있습니다. 여기서 커밋하면 그 변경까지 모두 들어갑니다.\n스테이지한 부분만 커밋하려면 아래의 '커밋' 버튼을 쓰세요. 그래도 계속할까요?": "These files also have unstaged changes. Committing here includes all of them.\nTo commit only the staged part, use the Commit button below. Continue anyway?",
+    "충돌 표시(<<<<<<<)가 남아 있습니다. 그대로 해결된 것으로 할까요?": "Conflict markers (<<<<<<<) remain. Mark as resolved anyway?",
     "올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요.": "No remote branch is set for this push. Use the Push button to choose the remote branch name.",
     "업스트림({})과 브랜치 이름이 다릅니다.": "The upstream ({}) has a different branch name.",
     "업스트림이 없습니다.": "There is no upstream.",

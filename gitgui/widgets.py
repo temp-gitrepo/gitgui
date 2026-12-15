@@ -338,7 +338,10 @@ class _DiffPane(QPlainTextEdit):
         if cur.hasSelection():
             doc = self.document()
             a = doc.findBlock(cur.selectionStart()).blockNumber()
-            b = doc.findBlock(cur.selectionEnd()).blockNumber()
+            end = cur.selectionEnd()
+            if doc.findBlock(end).position() == end:    # 다음 줄 맨 앞까지만 끈 것은 그 줄을 고른 게 아니다
+                end -= 1
+            b = doc.findBlock(end).blockNumber()
             rows = range(min(a, b), max(a, b) + 1)
         else:
             rows = [row]
@@ -547,7 +550,10 @@ class SideBySideDiffView(QWidget):
             fmt = fmts[i] if i < len(fmts) else None
             if isinstance(fmt, list):
                 # 글자 단위 구간 목록 — 수정된 줄에서 실제로 달라진 부분만 진하게.
+                text = block.text()
                 for start, end, f in fmt:
+                    # Qt 는 UTF-16 단위로 센다. 이모지처럼 두 칸인 글자 뒤는 파이썬 위치와 어긋난다.
+                    start, end = (len(text[:i].encode("utf-16-le", "surrogatepass")) // 2 for i in (start, end))
                     cur.setPosition(block.position() + start)
                     cur.setPosition(block.position() + end, QTextCursor.KeepAnchor)
                     cur.setCharFormat(f)
@@ -649,9 +655,10 @@ class SideBySideDiffView(QWidget):
         if lines and lines[-1] == "":
             lines = lines[:-1]
         for line in lines:
-            if line.startswith(("diff ", "index ", "+++", "---", "new file",
-                                "deleted file", "similarity ", "rename ",
-                                "old mode", "new mode")):
+            # 헝크 안에서는 "diff " 만 새 파일의 시작이다. "---"/"+++" 로 시작해도 지운/더한 본문 줄이다.
+            if line.startswith("diff ") or (cur_hunk_start is None and line.startswith(
+                    ("index ", "+++", "---", "new file", "deleted file", "similarity ", "rename ",
+                     "old mode", "new mode"))):
                 flush()
                 close_hunk(len(left) - 1)
                 if not hunks:

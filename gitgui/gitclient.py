@@ -890,6 +890,16 @@ class GitClient:
             args.append("--amend")
         return self._run(*args)
 
+    def files_to_delete(self, paths) -> tuple:
+        """paths 를 지울 때 영구히 사라지는 것: (git 이 모르는 새 파일·폴더, 그 안에 섞인 무시 파일)."""
+        tracked = set(self._run("ls-files", "-z").split("\0"))
+        new = [p for p in paths if p not in tracked]
+        if not new:
+            return [], []
+        def others(*a):
+            return set(filter(None, self._on_paths(["ls-files", "-z", "-o", *a], new).split("\0")))
+        return new, sorted(others() - others("--exclude-standard"))
+
     def delete_files(self, paths):
         """작업 폴더에서 파일(폴더면 통째로)을 디스크에서 지운다. 추적 중이던 파일은 '삭제됨' 변경으로 남는다."""
         for p in paths:
@@ -953,6 +963,9 @@ class GitClient:
 
     def _checkout_keeping_changes(self, *args):
         """체크아웃한다. 커밋하지 않은 변경 때문에 거부되면 보관 → 체크아웃 → 되돌리기."""
+        # --no-overwrite-ignore: 무시 파일(로컬 설정 등)을 말없이 덮어쓰지 않는다. 보관에도 안 들어가 되살릴 수 없다.
+        # 끝의 "--": 브랜치가 그사이 지워졌고 같은 이름의 폴더가 있으면, git 이 폴더의 변경을 되돌려 버린다.
+        args = ["--no-overwrite-ignore", *args, "--"]
         try:
             return self._run("checkout", *args)
         except GitError as refused:
@@ -1118,6 +1131,11 @@ class GitClient:
                 return ""
             raise
 
+    def stash_ids(self) -> dict:
+        """{stash@{n}: 커밋 해시}. 번호는 밀리므로 화면에 보인 것과 같은 stash 인지 해시로 확인한다."""
+        out = self._run("stash", "list", "--format=%gd%x09%H", check=False)
+        return dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+
     def stash_drop(self, ref: str):
         return self._run("stash", "drop", ref)
 
@@ -1128,6 +1146,17 @@ class GitClient:
             args.append("--prune")
         return self._run_streaming(*args, on_progress=on_progress)
 
+    def _refuse_overwriting(self, target: str, args):
+        """target 이 새로 넣는 파일이 이미 디스크에 있고 git 이 모르는 파일이면 멈춘다.
+        fast-forward 는 무시 파일(로컬 설정 등)을 말없이 덮어쓰고, 그 내용은 어디에도 남지 않는다."""
+        out = self._run("diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", target, check=False)
+        tracked = set(self._run("ls-files", "-z").split("\0"))
+        risk = [p for p in out.split("\0")
+                if p and p not in tracked and os.path.lexists(os.path.join(self.workdir, p))]
+        if risk:
+            raise GitError(args, 1, "", tr("받으면 git 이 모르는 내 파일이 덮어써져서 멈췄습니다. 파일을 옮긴 뒤 다시 하세요.")
+                           + "\n\n" + "\n".join(risk[:20]))
+
     PULL_MODES = {"rebase": ["--rebase"], "merge": ["--no-rebase", "--ff", "--no-edit"],
                   "ff": ["--no-rebase", "--ff-only"]}
 
@@ -1136,6 +1165,8 @@ class GitClient:
         # 커밋하지 않은 변경은 잠시 보관했다가 pull 뒤에 되돌린다(없으면 pull.rebase 설정에서 pull 이 거부된다)
         args = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true", "pull", "--progress"]
         args += self.PULL_MODES.get(mode, [])
+        self._run_streaming("fetch", "--progress", on_progress=on_progress)
+        self._refuse_overwriting("@{upstream}", args)
         out = self._run_streaming(*args, on_progress=on_progress)
         self._after_autostash(args)
         return out
