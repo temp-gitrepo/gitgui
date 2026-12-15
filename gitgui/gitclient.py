@@ -1026,8 +1026,9 @@ class GitClient:
                 self._on_paths(["checkout"], restore)
 
     def untrack(self, paths) -> str:
-        """추적 중지(파일은 디스크에 남김): git rm --cached."""
-        return self._on_paths(["rm", "-r", "--cached"], paths)
+        """추적 중지(파일은 디스크에 남김): git rm --cached.
+        -f: 스테이지한 뒤 다시 고친 파일은 git 이 거부한다. --cached 라서 디스크 파일은 그대로다."""
+        return self._on_paths(["rm", "-r", "-f", "--cached"], paths)
 
     def clean_preview(self) -> list:
         """git clean 으로 지워질 추적 안 되는 파일/폴더 목록(실제로 지우지 않음)."""
@@ -1194,7 +1195,8 @@ class GitClient:
                     and not self._restore_binary_conflicts():
                 return out
             raise GitError(["stash", "pop"], 1, "", tr("체크아웃은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n"
-                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.") + "\n\n" + str(e))
+                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.")
+                           + ("" if self.unmerged() else "\n\n" + str(e)))     # 충돌이면 git 의 영어 문장은 군더더기
         return out
 
     def checkout(self, name: str):
@@ -1348,9 +1350,11 @@ class GitClient:
         try:
             return self._run("stash", "pop" if pop else "apply", ref)
         except GitError:
-            if clean and self.unmerged() and not self._restore_binary_conflicts(ref):
-                return ""
-            raise
+            if not (clean and self.unmerged()):
+                raise
+            if self._restore_binary_conflicts(ref):     # 사람이 풀 충돌은 실패가 아니라 다음에 할 일이다
+                self.notice = tr("보관한 변경을 되돌리다 충돌이 났습니다. '충돌 해결…'로 처리하세요. 보관본은 stash 목록에 남아 있습니다.")
+            return ""
 
     def stash_ids(self) -> dict:
         """{stash@{n}: 커밋 해시}. 번호는 밀리므로 화면에 보인 것과 같은 stash 인지 해시로 확인한다."""

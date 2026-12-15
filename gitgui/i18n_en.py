@@ -2,6 +2,8 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "보관한 변경을 되돌리다 충돌이 났습니다. '충돌 해결…'로 처리하세요. 보관본은 stash 목록에 남아 있습니다.": "Restoring the stashed changes caused a conflict. Use Resolve Conflict…. The stash is still in the list.",
+    "다음 파일은 스테이지해 둔 내용이 사라집니다(디스크의 지금 내용은 남음):": "The staged snapshot of these files will be lost (the current file on disk stays):",
     "안에 다른 Git 저장소가 있습니다. 그 저장소의 커밋 이력까지 사라집니다:": "This contains another Git repository. Its commit history will be lost too:",
     "한국어": "Korean",
     "일본어": "Japanese",

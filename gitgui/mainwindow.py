@@ -2351,8 +2351,13 @@ class MainWindow(QMainWindow):
         if not paths:
             QMessageBox.information(self, tr("추적 중지"), tr("고른 파일은 아직 git 이 추적하지 않습니다."))
             return
+        unstaged = set(self.unstaged_model.paths(range(self.unstaged_model.rowCount())))
+        staged = set(self.staged_model.paths(range(self.staged_model.rowCount())))
+        partial = [p for p in paths if p in staged and p in unstaged]
+        note = ("\n\n" + tr("다음 파일은 스테이지해 둔 내용이 사라집니다(디스크의 지금 내용은 남음):") + "\n"
+                + self._names(partial)) if partial else ""
         if QMessageBox.question(self, tr("추적 중지"), tr("다음 파일을 git 추적에서 뺍니다(디스크 파일은 남음):\n")
-                                + self._names(paths)) == QMessageBox.Yes:
+                                + self._names(paths) + note) == QMessageBox.Yes:
             self._do(lambda: self.client.untrack(paths))
 
     def _clean_untracked(self):
