@@ -10,7 +10,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from . import crashlog, firstrun, splash, theme
-from .i18n import tr
+from .i18n import install_qt_translation, tr
 
 
 def main(argv=None):
@@ -27,6 +27,7 @@ def main(argv=None):
 
     settings = QSettings("gitgui", "GitGui")
     firstrun.run_if_needed(settings)                  # 첫 실행이면 테마·언어를 먼저 고른다
+    install_qt_translation(app)                       # 첫 실행에서 언어를 고른 뒤에
     theme.apply(settings.value("theme", "light"))     # 시작 화면도 고른 테마로
     splash.show()
     splash.stage(10, tr("프로그램 불러오는 중"))

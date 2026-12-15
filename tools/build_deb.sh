@@ -78,7 +78,8 @@ Q=$DEST/PySide6
 find "$Q" -maxdepth 1 -name 'Qt*.abi3.so' ! -name 'QtCore*' ! -name 'QtGui*' ! -name 'QtWidgets*' -delete
 find "$Q" -maxdepth 1 -type f -executable ! -name '*.so*' -delete
 find "$Q" -maxdepth 1 -name '*.pyi' -delete
-rm -rf "$Q"/{include,typesystems,glue,scripts,support,QtAsyncio} "$Q"/Qt/{qml,libexec,metatypes,translations,modules,sbom}
+rm -rf "$Q"/{include,typesystems,glue,scripts,support,QtAsyncio} "$Q"/Qt/{qml,libexec,metatypes,modules,sbom}
+find "$Q/Qt/translations" -mindepth 1 ! -name qtbase_ko.qm -delete    # 창의 기본 버튼 한국어
 find "$Q/Qt/lib" -name 'libQt6*' ! -name 'libQt6Core.*' ! -name 'libQt6Gui.*' ! -name 'libQt6Widgets.*' \
     ! -name 'libQt6DBus.*' ! -name 'libQt6XcbQpa.*' ! -name 'libQt6OpenGL.*' -delete
 find "$Q/Qt/plugins" -mindepth 1 -maxdepth 1 ! -name platforms ! -name imageformats ! -name platforminputcontexts -exec rm -rf {} +

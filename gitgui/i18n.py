@@ -45,6 +45,16 @@ def set_language(code: str):
     _lang = code if code in LANGUAGES else DEFAULT_LANGUAGE
 
 
+def install_qt_translation(app):
+    """창의 기본 버튼(확인·저장·취소·예·아니요)과 입력 칸 우클릭 메뉴는 Qt 가 가진 글이라 따로 번역을 싣는다."""
+    if language() != "ko":
+        return
+    from PySide6.QtCore import QLibraryInfo, QTranslator
+    translator = QTranslator(app)
+    if translator.load("qtbase_ko", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
+
+
 def _build_patterns():
     from .i18n_en import EN
     pats = []
