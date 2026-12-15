@@ -56,7 +56,9 @@ def show() -> Splash:
     global active
     active = Splash()
     active.adjustSize()
-    active.move(QApplication.primaryScreen().availableGeometry().center() - active.rect().center())
+    screen = QApplication.primaryScreen()
+    if screen:
+        active.move(screen.availableGeometry().center() - active.rect().center())
     active.show()
     return active
 

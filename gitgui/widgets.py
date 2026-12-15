@@ -216,7 +216,10 @@ def build_partial_patch(file_header: str, raw: list, selected: set, reverse: boo
     for gone, mode, empty, other, count in (("+++ ", "deleted file mode", "+++ /dev/null", "--- ", new),
                                             ("--- ", "new file mode", "--- /dev/null", "+++ ", old)):
         if count and any(x.startswith(mode) for x in lines):
-            source = next(x for x in lines if x.startswith(other))[4:]
+            other_line = next((x for x in lines if x.startswith(other)), None)
+            if other_line is None:
+                continue
+            source = other_line[4:]
             swapped = source.replace("a/", "b/", 1) if gone == "+++ " else source.replace("b/", "a/", 1)
             lines = [gone + swapped if x.startswith(empty) else x
                      for x in lines if not x.startswith((mode, "index "))]
