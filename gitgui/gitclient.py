@@ -97,13 +97,15 @@ def read_text_file(path: str) -> str:
         return decode_text(f.read())[0].replace("\r\n", "\n")
 
 
-def save_text_file(path: str, content: str):
+def save_text_file(path: str, content: str, encoding: str = None):
     """원래 파일의 인코딩과 줄바꿈(CRLF)을 지켜서 저장한다."""
     old = b""
     if os.path.exists(path):
         with open(path, "rb") as f:
             old = f.read()
-    encoding = decode_text(old)[1]
+    encoding = encoding or decode_text(old)[1]
+    if old.startswith(b"\xef\xbb\xbf") and not content.startswith("\ufeff"):    # BOM 은 편집 창에 안 보인다
+        content = "\ufeff" + content
     if b"\r\n" in old:
         content = content.replace("\r\n", "\n").replace("\n", "\r\n")
     try:
@@ -738,9 +740,29 @@ class GitClient:
         self._on_paths(["checkout", f"--{side}"], [path])
         self.stage([path])
 
+    def _mixed_conflict(self, path: str) -> Optional[str]:
+        """두 쪽의 인코딩이 달라(utf-8 / cp949) 합친 파일을 한 인코딩으로 읽을 수 없으면, 저장에 쓸 내 쪽 인코딩."""
+        with open(os.path.join(self.workdir, path), "rb") as f:
+            if decode_text(f.read())[1] != "latin-1":
+                return None
+        sides = {}
+        for stage in ("2", "3"):
+            proc = subprocess.run(["git", "show", f":{stage}:{path}"], cwd=self.workdir, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+            sides[stage] = decode_text(proc.stdout)[1]
+        return None if "latin-1" in sides.values() else sides["2"]
+
+    def conflict_text(self, path: str) -> str:
+        """충돌 표시가 든 작업 파일을 편집할 글로 읽는다. 인코딩이 섞였으면 줄마다 읽는다."""
+        full = os.path.join(self.workdir, path)
+        if not self._mixed_conflict(path):
+            return read_text_file(full)
+        with open(full, "rb") as f:
+            return "".join(decode_text(line)[0] for line in f.read().splitlines(True)).replace("\r\n", "\n")
+
     def resolve_conflict(self, path: str, content: str):
         """해결한 내용을 파일에 쓰고 스테이지한다."""
-        save_text_file(os.path.join(self.workdir, path), content)
+        save_text_file(os.path.join(self.workdir, path), content, self._mixed_conflict(path))
         self.stage([path])
 
     def commit_diff(self, commit_hash: str) -> str:
@@ -1084,14 +1106,32 @@ class GitClient:
     def operation_continue(self, op: str) -> str:
         if op == "merge":
             return self._run("commit", "--no-edit")
-        out = self._run(op, "--continue")
+        try:
+            out = self._run(op, "--continue")
+        except GitError:
+            if self.unmerged():
+                return self._next_conflict()
+            nothing = not self.unmerged() and not self._run("diff", "--cached", "--name-only", check=False).strip()
+            if nothing and self.current_operation() == op:     # 고른 내용이 상대 쪽과 같아 빈 커밋이 됨
+                raise GitError([op, "--continue"], 1, "", tr("해결한 결과가 바뀐 것이 없어 커밋할 것이 없습니다. '건너뛰기'를 누르세요."))
+            raise
         self._after_autostash([op, "--continue"])
         return out
 
     def operation_skip(self, op: str) -> str:
-        out = self._run(op, "--skip")
+        try:
+            out = self._run(op, "--skip")
+        except GitError:
+            if self.unmerged():
+                return self._next_conflict()
+            raise
         self._after_autostash([op, "--skip"])
         return out
+
+    def _next_conflict(self) -> str:
+        """계속/건너뛰기 뒤에 다음 커밋이 또 충돌한 것은 실패가 아니다."""
+        self.notice = tr("다음 커밋에서 충돌이 났습니다. '충돌 해결…'을 눌러 이어서 처리하세요.")
+        return ""
 
     def operation_abort(self, op: str) -> str:
         return self._run(op, "--abort")

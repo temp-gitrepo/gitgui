@@ -1624,9 +1624,8 @@ class MainWindow(QMainWindow):
             self._choose_side(path, deleted)
             return
         versions = self.client.conflict_versions(path)
-        full = os.path.join(self.client.workdir, path)
         try:
-            merged = read_text_file(full)
+            merged = self.client.conflict_text(path)
         except OSError as e:
             QMessageBox.critical(self, tr("오류"), str(e))
             return

@@ -2,6 +2,8 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "다음 커밋에서 충돌이 났습니다. '충돌 해결…'을 눌러 이어서 처리하세요.": "The next commit has a conflict. Press Resolve Conflict… to continue.",
+    "해결한 결과가 바뀐 것이 없어 커밋할 것이 없습니다. '건너뛰기'를 누르세요.": "The resolved result has no changes, so there is nothing to commit. Press Skip.",
     "정말 Push 하시겠습니까?\n({} → {}/{})": "Really Push?\n({} → {}/{})",
     "업스트림": "Upstream",
     "분리된 HEAD 에는 업스트림을 걸 수 없습니다. 브랜치를 먼저 체크아웃하세요.": "A detached HEAD cannot have an upstream. Check out a branch first.",
