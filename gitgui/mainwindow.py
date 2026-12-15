@@ -672,6 +672,8 @@ class MainWindow(QMainWindow):
 
     def _register_repos(self, paths):
         """찾은 저장소를 목록에 모두 넣는다(개수 제한으로 빠뜨리지 않는다)."""
+        if not paths:
+            return
         self._set("recent_repos", list(paths) + self._recent_repos())
         # 새로 등록한 저장소만 상태를 읽는다 — "3/12  저장소이름" 진행 팝업이 뜬다.
         self._populate_repo_list(self._recent_repos(), current=self.client.workdir if self.client else "",
@@ -1531,16 +1533,22 @@ class MainWindow(QMainWindow):
 
     def stage_selected(self):
         paths = self.unstaged_model.paths(self._selected_rows(self.unstaged_view))
+        if not self.client or not paths:
+            return
         self._do(lambda: self.client.stage(paths))
 
     def unstage_selected(self):
         items = [self.staged_model.item_at(r) for r in self._selected_rows(self.staged_view)]
         # 이름 바꾸기는 옛 이름까지 함께 내려야 삭제가 스테이지에 남지 않는다
         paths = [p for fc in items if fc for p in (fc.path, fc.orig_path) if p]
+        if not self.client or not paths:
+            return
         self._do(lambda: self.client.unstage(paths))
 
     def commit_selected(self, view=None):
         """목록(변경됨 또는 스테이지됨)에서 고른 파일만 바로 커밋한다(메시지를 묻고, 다른 스테이지 파일은 건드리지 않음)."""
+        if not self.client:
+            return
         view = view or self.unstaged_view
         rows = self._selected_rows(view)
         paths = view.model().paths(rows)
@@ -1574,7 +1582,10 @@ class MainWindow(QMainWindow):
     def _loss_note(self, paths) -> str:
         """확인 창에 덧붙일 말: 새 파일은 영구 삭제되고, 폴더 안의 무시 파일도 함께 지워진다."""
         new, ignored = self.client.files_to_delete(paths)
+        repos = self.client.nested_repos(new)
         text = ""
+        if repos:
+            text += "\n\n" + tr("안에 다른 Git 저장소가 있습니다. 그 저장소의 커밋 이력까지 사라집니다:") + "\n" + self._names(repos)
         if new:
             text += "\n\n" + tr("새 파일은 영구 삭제되어 되살릴 수 없습니다:") + "\n" + self._names(new)
         if ignored:
@@ -1838,6 +1849,8 @@ class MainWindow(QMainWindow):
             self.commit_msg.setPlainText(self.client.last_commit_message())
 
     def do_commit(self):
+        if not self.client:
+            return
         msg = self.commit_msg.toPlainText().strip()
         if not msg:
             QMessageBox.information(self, tr("안내"), tr("커밋 메시지를 입력하세요."))

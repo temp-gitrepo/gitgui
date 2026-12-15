@@ -2,6 +2,7 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "안에 다른 Git 저장소가 있습니다. 그 저장소의 커밋 이력까지 사라집니다:": "This contains another Git repository. Its commit history will be lost too:",
     "한국어": "Korean",
     "일본어": "Japanese",
     "중국어": "Chinese",

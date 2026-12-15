@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,12 @@ def save_text_file(path: str, content: str, encoding: str = None):
         raise GitError(["save"], 1, "", tr(f"이 파일의 인코딩({encoding})으로 저장할 수 없는 글자가 있습니다: {path}"))
     with open(path, "wb") as f:
         f.write(data)
+
+
+def _remove_readonly(func, path, exc_info):
+    """윈도우는 읽기 전용 파일(.git/objects 등)을 못 지워 폴더가 반만 지워진다. 읽기 전용을 풀고 다시 지운다."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
 
 
 def _clean_env():
@@ -973,7 +980,7 @@ class GitClient:
         return self._run("reflog", "--date=iso", f"-n{limit}", check=False)
 
     def blame(self, path: str) -> str:
-        return self._mixed_text("blame", "-w", "--date=short", "--", path)
+        return self._mixed_text("--literal-pathspecs", "blame", "-w", "--date=short", "--", path)
 
     def file_log(self, path: str, limit: int = 300) -> str:
         fmt = "%h  %ad  %an : %s"
@@ -986,12 +993,16 @@ class GitClient:
 
     def unstage(self, paths):
         paths = list(paths)
-        if paths:
-            # git 2.23+ : restore --staged. 실패하면 reset 으로 폴백.
-            try:
-                self._on_paths(["restore", "--staged"], paths)
-            except GitError:
-                self._on_paths(["reset", "--quiet", "HEAD"], paths)
+        if not paths:
+            return
+        if not self.head_hash():        # 첫 커밋 전(HEAD 없음)에는 restore/reset 이 모두 실패한다
+            self._on_paths(["rm", "-r", "--cached", "--quiet"], paths)
+            return
+        # git 2.23+ : restore --staged. 실패하면 reset 으로 폴백.
+        try:
+            self._on_paths(["restore", "--staged"], paths)
+        except GitError:
+            self._on_paths(["reset", "--quiet", "HEAD"], paths)
 
     def discard(self, paths):
         """워킹트리 변경 되돌리기 (untracked 는 삭제)."""
@@ -1027,7 +1038,9 @@ class GitClient:
         return self._run("clean", "-fd")
 
     def undo_last_commit(self) -> str:
-        """마지막 커밋 취소(변경은 스테이지에 그대로 남김)."""
+        """마지막 커밋 취소(변경은 스테이지에 그대로 남김). 첫 커밋(부모 없음)도 지원."""
+        if not self._run("rev-parse", "-q", "--verify", "HEAD~1", check=False).strip():
+            return self._run("update-ref", "-d", "HEAD")
         return self._run("reset", "--soft", "HEAD~1")
 
     def tracked_files(self) -> list:
@@ -1077,12 +1090,25 @@ class GitClient:
             return set(filter(None, self._on_paths(["ls-files", "-z", "-o", *a], new).split("\0")))
         return new, sorted(others() - others("--exclude-standard"))
 
+    def nested_repos(self, paths) -> list:
+        """paths 폴더 안에 든 다른 Git 저장소. 지우면 그 저장소의 이력도 함께 사라진다."""
+        found = []
+        for p in paths:
+            full = os.path.join(self.workdir, p.rstrip("/"))
+            if not os.path.isdir(full) or os.path.islink(full):
+                continue
+            for root, dirs, files in os.walk(full):
+                if ".git" in dirs or ".git" in files:
+                    found.append(os.path.relpath(root, self.workdir).replace(os.sep, "/") + "/")
+                    dirs[:] = []
+        return found
+
     def delete_files(self, paths):
         """작업 폴더에서 파일(폴더면 통째로)을 디스크에서 지운다. 추적 중이던 파일은 '삭제됨' 변경으로 남는다."""
         for p in paths:
             full = os.path.join(self.workdir, p.rstrip("/"))
             if os.path.isdir(full) and not os.path.islink(full):   # 폴더 링크는 링크만 지운다
-                shutil.rmtree(full)
+                shutil.rmtree(full, onerror=_remove_readonly)
             elif os.path.lexists(full):
                 os.remove(full)
 
