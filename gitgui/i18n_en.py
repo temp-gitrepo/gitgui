@@ -2,6 +2,8 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "고른 파일에 커밋할 변경이 없습니다.": "The selected files have no changes to commit.",
+    "수정한 결과가 이전 커밋과 같아 빈 커밋이 됩니다. 스테이지한 변경을 확인하세요.": "The amended result would be an empty commit. Check the staged changes.",
     "얕은 복제라 이전 커밋이 없어 마지막 커밋을 취소할 수 없습니다.": "This is a shallow clone without the previous commit, so the last commit cannot be undone.",
     "분리된 HEAD 의 첫 커밋은 취소할 수 없습니다.": "The first commit cannot be undone on a detached HEAD.",
     "보관한 변경을 되돌리다 충돌이 났습니다. '충돌 해결…'로 처리하세요. 보관본은 stash 목록에 남아 있습니다.": "Restoring the stashed changes caused a conflict. Use Resolve Conflict…. The stash is still in the list.",

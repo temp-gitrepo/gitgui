@@ -1070,7 +1070,12 @@ class GitClient:
         args = ["commit", "-m", message]
         if amend:
             args.append("--amend")
-        return self._run(*args)
+        try:
+            return self._run(*args)
+        except GitError as e:
+            if amend and "empty" in str(e):     # 수정한 결과가 직전 커밋의 부모와 같아 빈 커밋이 된다
+                raise GitError(args, 1, "", tr("수정한 결과가 이전 커밋과 같아 빈 커밋이 됩니다. 스테이지한 변경을 확인하세요.")) from None
+            raise
 
     def files_to_delete(self, paths) -> tuple:
         """paths 를 지울 때 영구히 사라지는 것: (git 이 모르는 새 파일·폴더, 그 안에 섞인 무시 파일)."""
@@ -1119,6 +1124,8 @@ class GitClient:
         # 삭제가 이미 스테이지된 파일은 add 할 대상이 없어 git 이 거부하므로 뺀다
         self.stage([p for p in paths if os.path.lexists(os.path.join(self.workdir, p))
                     or self._on_paths(["ls-files"], [p]).strip()])
+        if not self._run("--literal-pathspecs", "status", "--porcelain", "--", *paths, check=False).strip():
+            raise GitError(["commit"], 1, "", tr("고른 파일에 커밋할 변경이 없습니다."))
         return self._run("--literal-pathspecs", "commit", "--only", "-m", message, "--", *paths)
 
     def last_commit_message(self) -> str:
