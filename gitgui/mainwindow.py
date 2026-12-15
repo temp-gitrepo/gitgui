@@ -30,7 +30,7 @@ from .gitclient import (Cancelled, Commit, GitClient, GitError,
                         read_text_file, save_text_file)
 from .models import FileChangeModel, LogModel, mark_branch, fmt_when
 from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictResolveDialog,
-                      DiffPanel, GitignoreDialog, GraphDelegate, InteractiveRebaseDialog,
+                      DiffPanel, encoding_name, GitignoreDialog, GraphDelegate, InteractiveRebaseDialog,
                       ProgressDialog, RemoteManagerDialog, RepoListWidget, RepoSettingsDialog, TextDialog,
                       WorktreeAddDialog, _parse_refs, action_icon, avatar_pixmap,
                       REPO_CURRENT_ROLE, LogView)
@@ -1623,14 +1623,20 @@ class MainWindow(QMainWindow):
         if deleted or self.client.is_binary_file(path):   # 합쳐서 고칠 수 없으니 어느 쪽을 쓸지 고른다
             self._choose_side(path, deleted)
             return
+        client = self.client
+
+        def reload(name):
+            return client.conflict_versions(path, name), client.conflict_text(path, name)
+
         versions = self.client.conflict_versions(path)
         try:
+            enc = dict(self.client.conflict_encodings(path), reload=reload)
             merged = self.client.conflict_text(path)
         except OSError as e:
             QMessageBox.critical(self, tr("오류"), str(e))
             return
         dlg = ConflictResolveDialog(self, path, versions["base"], versions["ours"],
-                                    versions["theirs"], merged, self.client.conflict_sides(path))
+                                    versions["theirs"], merged, self.client.conflict_sides(path), enc)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         content = dlg.resolved_text()      # 창의 글은 화면 스레드에서 읽는다
@@ -1638,7 +1644,8 @@ class MainWindow(QMainWindow):
                 self, tr("충돌 해결"), tr("충돌 표시(<<<<<<<)가 남아 있습니다. 그대로 해결된 것으로 할까요?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        self._do(lambda: self.client.resolve_conflict(path, content))
+        save = dlg.save_encoding()
+        self._do(lambda: self.client.resolve_conflict(path, content, save))
 
     def _choose_side(self, path, deleted: bool):
         """바이너리이거나 한쪽에서 지운 파일: 어느 쪽을 쓸지만 고른다(지운 쪽을 고르면 파일을 지운다)."""
@@ -1646,12 +1653,14 @@ class MainWindow(QMainWindow):
         stages = self.client.conflict_stages(path)
         ours_name += "" if "2" in stages else tr(" — 지움")
         theirs_name += "" if "3" in stages else tr(" — 지움")
+        utf16 = self.client.is_utf16_conflict(path)
         box = QMessageBox(self)
         box.setWindowTitle(tr("충돌 해결"))
         box.setIcon(QMessageBox.Question)
         box.setText(tr(f"한쪽에서 지운 파일입니다. 어느 쪽을 쓸까요?\n{path}") if deleted
                     else tr(f"바이너리 파일입니다. 어느 쪽 파일을 쓸까요?\n{path}"))
-        box.setInformativeText(f"① {ours_name}\n② {theirs_name}")
+        box.setInformativeText(f"① {ours_name}\n② {theirs_name}" + (
+            "\n\n" + tr("UTF-16 글 파일이라 git 이 바이너리로 봅니다. 줄 단위로 합칠 수 없으니 한쪽을 고르세요.") if utf16 else ""))
         ours = box.addButton(f"① {ours_name}", QMessageBox.AcceptRole)
         theirs = box.addButton(f"② {theirs_name}", QMessageBox.ActionRole)
         box.addButton(tr("취소"), QMessageBox.RejectRole)
@@ -1675,6 +1684,8 @@ class MainWindow(QMainWindow):
             text = str(e)
         self.diff_panel.show_text(text, path=None if fc.conflicted else fc.path, staged=staged)
         self._wt_diff = (view, fc.path)     # 새로고침 뒤에 같은 파일을 다시 보여 준다
+        if not fc.conflicted:
+            self._note_encoding(fc.path, lambda: self._show_wt_diff(view), staged=staged)
 
     def _hunk_action(self, action: str, path: str, patch: str):
         if not self.client:
@@ -2531,6 +2542,36 @@ class MainWindow(QMainWindow):
             text = str(e)
         self._wt_diff = None
         self.diff_panel.show_text(text)
+        self._note_encoding(fc.path, lambda: self._show_commit_file_diff(view), commit=self._current_commit)
+
+    def _note_encoding(self, path, reshow, staged=False, commit=None):
+        """파일의 글자가 깨질 것 같으면 비교 화면에 알리고 인코딩을 추천한다."""
+        chosen = self.client.encoding_override.get(path)
+        try:
+            info = self.client.encoding_info(path, staged=staged, commit=commit)
+        except OSError:
+            return
+        old, new = info["old"], info["new"]
+        changed = bool(old and new and old != new)
+        if not (info["garbled"] or changed or chosen):
+            return
+        if chosen:
+            note = tr(f"고른 인코딩 {encoding_name(chosen)} 로 보는 중입니다.")
+        elif changed:
+            note = tr(f"인코딩이 바뀐 파일이라 글자가 깨질 수 있습니다. 이전 {encoding_name(old)} → 지금 {encoding_name(new)}.")
+        else:
+            note = tr("인코딩이 달라 글자가 깨질 수 있습니다.")
+        if info["best"] and info["best"] != chosen:
+            note += " " + tr(f"추천: {encoding_name(info['best'])} — 오른쪽에서 고르세요.")
+
+        def pick(name):
+            if name:
+                self.client.encoding_override[path] = name
+            else:
+                self.client.encoding_override.pop(path, None)
+            reshow()
+
+        self.diff_panel.set_encoding_note(note, chosen, pick)
 
     def _log_menu(self, pos):
         rows = self._selected_rows(self.log_view)

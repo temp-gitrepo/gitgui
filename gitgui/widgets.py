@@ -11,7 +11,7 @@ import time
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap,
                            QPolygonF, QTextBlockFormat, QTextCharFormat, QTextCursor)
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFrame,
                                QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
 
 from .i18n import tr
 from . import theme
-from .gitclient import GitError
+from .gitclient import ENCODINGS, GitError
 
 # 파일 상태 코드 -> (배경색, 기호). +(추가)/−(삭제)처럼 기호로도 구분되게 한다.
 _FILE_STATUS_STYLE = {
@@ -761,6 +761,18 @@ class DiffPanel(QWidget):
         toggle_row.addWidget(self._next_hunk_btn)
         lay.addLayout(toggle_row)
 
+        self._enc_label = QLabel()
+        self._enc_band = _encoding_band(self._enc_label)
+        self._enc_combo = QComboBox()
+        self._enc_combo.addItem(tr("자동"), None)
+        for name in ENCODINGS:
+            self._enc_combo.addItem(encoding_name(name), name)
+        self._enc_combo.activated.connect(lambda i: self._on_encoding(self._enc_combo.itemData(i)))
+        self._enc_band.layout().addWidget(self._enc_combo)
+        self._on_encoding = None
+        self._enc_band.hide()
+        lay.addWidget(self._enc_band)
+
         self.view = SideBySideDiffView(interactive=interactive)
         lay.addWidget(self.view)
 
@@ -772,7 +784,15 @@ class DiffPanel(QWidget):
     def on_hunk_action(self, fn):
         self.view.on_hunk_action = fn
 
+    def set_encoding_note(self, note: str, current: str, on_pick):
+        """인코딩 안내 띠를 보인다. on_pick(인코딩 또는 None=자동)."""
+        self._enc_label.setText(note)
+        self._enc_combo.setCurrentIndex(max(0, self._enc_combo.findData(current)))
+        self._on_encoding = on_pick
+        self._enc_band.show()
+
     def show_text(self, text: str, path: str = None, staged: bool = False):
+        self._enc_band.hide()
         self.view.show_text(text, path=path, staged=staged)
         has_hunks = bool(self.view._hunks)
         self._prev_hunk_btn.setEnabled(has_hunks)
@@ -1269,21 +1289,51 @@ class InteractiveRebaseDialog(QDialog):
         return "\n".join(lines) + ("\n" if lines else "")
 
 
+def encoding_name(enc: str) -> str:
+    """화면에 보일 인코딩 이름."""
+    lang = {"cp949": tr("한국어"), "cp932": tr("일본어"), "gbk": tr("중국어"), "latin-1": tr("서유럽")}.get(enc)
+    return f"{enc.upper()} ({lang})" if lang else enc.upper()
+
+
+def _encoding_band(label: QLabel) -> QFrame:
+    """경고 색 띠 안에 안내 글을 담는다(색 띠 + 글자)."""
+    band = QFrame()
+    band.setObjectName("opBanner")
+    row = QHBoxLayout(band)
+    row.setContentsMargins(8, 4, 8, 4)
+    label.setWordWrap(True)
+    row.addWidget(label, 1)
+    return band
+
+
 class ConflictResolveDialog(QDialog):
     """충돌 파일의 base/ours/theirs 를 나란히 보여주고, 고친 내용을 저장+스테이지한다."""
 
     def __init__(self, parent, path: str, base_text: str, ours_text: str,
-                theirs_text: str, merged_text: str, sides: tuple = None):
+                theirs_text: str, merged_text: str, sides: tuple = None, enc: dict = None):
+        """enc: GitClient.conflict_encodings() 결과에 reload(인코딩) → (versions, merged) 를 더한 것."""
         super().__init__(parent)
+        self._enc, self._path = enc, path
         self.setWindowTitle(tr(f"충돌 해결 — {path}"))
         self.resize(1000, 650)
 
         lay = QVBoxLayout(self)
-        top = QSplitter(Qt.Horizontal)
-        top.addWidget(self._readonly_pane(tr("BASE(공통 조상)"), base_text))
         ours_name, theirs_name = sides or (tr("OURS(내 쪽)"), tr("THEIRS(상대 쪽)"))
-        top.addWidget(self._readonly_pane(f"① {ours_name}", ours_text))
-        top.addWidget(self._readonly_pane(f"② {theirs_name}", theirs_text))
+        if enc and enc["warn"]:
+            ours, theirs, save = enc["ours"], enc["theirs"], enc["save"]
+            text = tr("인코딩이 달라 글자가 깨질 수 있습니다.")
+            if ours and theirs:
+                text += " " + tr(f"① {encoding_name(ours)}, ② {encoding_name(theirs)}.")
+            if save:
+                text += " " + tr(f"추천 저장 인코딩: {encoding_name(save)} (내 쪽 기준).")
+            lay.addWidget(_encoding_band(QLabel(text + " " + tr("글자가 깨져 보이면 아래에서 읽는 인코딩을 바꾸세요."))))
+        self._texts = (ours_text, theirs_text)
+        top = QSplitter(Qt.Horizontal)
+        self._panes = [self._readonly_pane(title, text) for title, text in
+                       ((tr("BASE(공통 조상)"), base_text), (f"① {ours_name}", ours_text),
+                        (f"② {theirs_name}", theirs_text))]
+        for pane in self._panes:
+            top.addWidget(pane)
         lay.addWidget(top, 3)
 
         lay.addWidget(QLabel(tr("<b>결과(직접 편집 후 저장)</b>")))
@@ -1295,18 +1345,76 @@ class ConflictResolveDialog(QDialog):
 
         btn_row = QHBoxLayout()
         use_ours = QPushButton(tr(f"① 전체 사용: {ours_name}"))
-        use_ours.clicked.connect(lambda: self.editor.setPlainText(ours_text))
+        use_ours.clicked.connect(lambda: self._use(0))
         use_theirs = QPushButton(tr(f"② 전체 사용: {theirs_name}"))
-        use_theirs.clicked.connect(lambda: self.editor.setPlainText(theirs_text))
+        use_theirs.clicked.connect(lambda: self._use(1))
         btn_row.addWidget(use_ours)
         btn_row.addWidget(use_theirs)
         btn_row.addStretch(1)
         lay.addLayout(btn_row)
 
+        self._save_combo = None
+        if enc and (enc["warn"] or enc["save"]):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(tr("읽는 인코딩:")))
+            self._read_combo = QComboBox()
+            self._read_combo.addItem(tr("자동"), None)
+            self._save_combo = QComboBox()
+            for name in ENCODINGS:
+                self._read_combo.addItem(encoding_name(name), name)
+                self._save_combo.addItem(encoding_name(name), name)
+            self._read_combo.activated.connect(self._reload)
+            self._read_index = 0
+            self._save_combo.setCurrentIndex(max(0, self._save_combo.findData(enc["save"] or "utf-8")))
+            row.addWidget(self._read_combo)
+            row.addSpacing(16)
+            row.addWidget(QLabel(tr("저장 인코딩:")))
+            row.addWidget(self._save_combo)
+            row.addStretch(1)
+            lay.addLayout(row)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
+
+    def _use(self, side: int):
+        self.editor.setPlainText(self._texts[side])
+        self.editor.document().setModified(True)     # 읽는 인코딩을 바꾸면 사라지므로 고친 것으로 친다
+
+    def _reload(self, index: int):
+        """읽는 인코딩을 바꿔 네 칸을 다시 읽는다."""
+        if index == self._read_index:
+            return
+        if self.editor.document().isModified() and QMessageBox.question(
+                self, tr("읽는 인코딩"), tr("결과 칸에 고친 내용이 사라집니다. 다시 읽을까요?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            self._read_combo.setCurrentIndex(self._read_index)
+            return
+        self._read_index = index
+        name = self._read_combo.itemData(index)
+        versions, merged = self._enc["reload"](name)
+        for pane, key in zip(self._panes, ("base", "ours", "theirs")):
+            pane.findChild(QPlainTextEdit).setPlainText(versions[key] or tr("(없음 — 추가/삭제된 쪽)"))
+        self._texts = (versions["ours"], versions["theirs"])
+        self.editor.setPlainText(merged)
+        if name:
+            self._save_combo.setCurrentIndex(self._save_combo.findData(name))
+
+    def save_encoding(self):
+        """고른 저장 인코딩. 고를 것이 없었으면 None(파일 그대로)."""
+        return self._save_combo.currentData() if self._save_combo else None
+
+    def accept(self):
+        name = self.save_encoding()
+        if name:
+            try:
+                self.editor.toPlainText().encode(name)
+            except UnicodeError:     # 창을 닫은 뒤에 실패하면 고친 내용이 사라진다
+                QMessageBox.warning(self, tr("저장 인코딩"), tr(
+                    f"{encoding_name(name)} 로는 저장할 수 없는 글자가 있습니다. 저장 인코딩을 UTF-8 로 바꾸거나 그 글자를 고치세요."))
+                return
+        super().accept()
 
     @staticmethod
     def _mono_font() -> QFont:

@@ -89,6 +89,67 @@ def decode_text(data: bytes) -> tuple:
     return data.decode("latin-1"), "latin-1"
 
 
+ENCODINGS = ("utf-8", "cp949", "cp932", "gbk", "latin-1")
+_COMMON_HANZI = set("的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经")
+
+
+def _encoding_score(data: bytes, encoding: str) -> float:
+    """data 를 encoding 으로 읽었을 때 그 말의 글처럼 보이는 정도. 읽을 수 없으면 -1."""
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        return -1.0
+    if encoding == "utf-8":     # 우연히 utf-8 로 읽히는 다른 인코딩은 거의 없다
+        return 2.0
+    if encoding == "latin-1":   # 서유럽 글은 강세 문자가 영문 사이에 한 글자씩 있다
+        runs = re.findall(r"[^\x00-\x7f]+", text)
+        return 0.6 if sum(len(r) == 1 for r in runs) > 0.8 * len(runs) else 0.05
+    wide = [c for c in text if c > "\x7f"]
+    total = 0.0
+    for c in wide:
+        b = c.encode(encoding)
+        lead, trail = b[0], b[-1]
+        if encoding == "cp949":
+            if "가" <= c <= "힣" and lead >= 0xA1 and trail >= 0xA1:
+                total += 1.0
+            elif 0xA1 <= lead <= 0xAC and trail >= 0xA1:
+                total += 0.5
+        elif encoding == "cp932":
+            if "\u3040" <= c <= "\u30ff":
+                total += 1.0
+            elif 0x88 <= lead <= 0x98:
+                total += 0.6
+            elif lead == 0x81:
+                total += 0.5
+        else:
+            if c in _COMMON_HANZI:
+                total += 2.0
+            elif 0xB0 <= lead <= 0xD7 and trail >= 0xA1:
+                total += 0.7
+            elif 0xA1 <= lead <= 0xA3:
+                total += 0.5
+    return total / len(wide) if wide else 0.0
+
+
+def guess_encodings(data: bytes) -> list:
+    """data 를 읽을 수 있는 인코딩을 그럴듯한 순서로. 영문·숫자뿐이면 가릴 것이 없어 빈 목록."""
+    if len(data) > 100000:      # 큰 파일은 앞부분만(줄 끝에서 잘라 글자가 끊기지 않게)
+        data = data[:data.rfind(b"\n", 0, 100000) + 1] or data
+    if data.isascii() or b"\0" in data:
+        return []
+    scored = [(_encoding_score(data, enc), -i, enc) for i, enc in enumerate(ENCODINGS)]
+    return [enc for score, _, enc in sorted(scored, reverse=True) if score >= 0]
+
+
+def looks_garbled(data: bytes) -> bool:
+    """자동으로 읽은 결과(decode_text)가 깨져 보일 것 같은지."""
+    guess = guess_encodings(data)
+    if not guess:
+        return False
+    used = decode_text(data)[1]
+    return guess[0] != used or (used == "latin-1" and _encoding_score(data, used) < 0.5)
+
+
 def read_text_file(path: str) -> str:
     """파일을 화면에서 고칠 글(줄바꿈은 \n)로 읽는다. 파일이 없으면 빈 문자열."""
     if not os.path.exists(path):
@@ -104,7 +165,7 @@ def save_text_file(path: str, content: str, encoding: str = None):
         with open(path, "rb") as f:
             old = f.read()
     encoding = encoding or decode_text(old)[1]
-    if old.startswith(b"\xef\xbb\xbf") and not content.startswith("\ufeff"):    # BOM 은 편집 창에 안 보인다
+    if old.startswith(b"\xef\xbb\xbf") and encoding.startswith("utf") and not content.startswith("\ufeff"):    # BOM 은 편집 창에 안 보인다
         content = "\ufeff" + content
     if b"\r\n" in old:
         content = content.replace("\r\n", "\n").replace("\n", "\r\n")
@@ -194,6 +255,7 @@ class GitClient:
         self.notice = ""    # 성공했지만 사용자에게 알려야 하는 말(화면이 보여 주고 비운다)
         self.workdir = os.path.abspath(workdir)
         self._diff_encoding = "utf-8"    # 마지막으로 보여 준 diff 본문의 인코딩(헝크 패치를 같은 바이트로 되돌린다)
+        self.encoding_override = {}      # {경로: 사용자가 고른 인코딩}
 
     # ------------------------------------------------------------------ core
     def _run(self, *args, check=True, stdin_text=None) -> str:
@@ -226,13 +288,20 @@ class GitClient:
                 batch, size = [], 0
         return "".join(out)
 
-    def _diff_text(self, *args) -> str:
+    def _diff_text(self, *args, encoding: str = None) -> str:
         """diff 를 바이트로 받아, 본문은 파일의 인코딩으로 읽는다(줄 끝 \r 도 남겨야 패치가 적용된다)."""
         cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
         data = subprocess.run(cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               creationflags=_NO_WINDOW, env=_git_env()).stdout
         head, mark, body = data.partition(b"\n@@")
         text, self._diff_encoding = decode_text(mark + body)
+        if encoding:    # 고른 인코딩이 바이트를 그대로 되돌릴 수 있을 때만(헝크 적용이 내용을 바꾸지 않게)
+            try:
+                picked = (mark + body).decode(encoding)
+                if picked.encode(encoding) == mark + body:
+                    text, self._diff_encoding = picked, encoding
+            except UnicodeError:
+                pass
         return head.decode("utf-8", "replace") + text
 
     def _mixed_text(self, *args, check=False) -> str:
@@ -647,11 +716,37 @@ class GitClient:
         return self._run("remote", "set-url", name, url)
 
     # ------------------------------------------------------------------ diff
+    def _blob(self, spec: str) -> bytes:
+        """git 이 가진 파일 내용. 없으면 빈 바이트."""
+        proc = subprocess.run(["git", "cat-file", "blob", spec], cwd=self.workdir, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, creationflags=_NO_WINDOW, env=_git_env())
+        return proc.stdout if proc.returncode == 0 else b""
+
+    def encoding_info(self, path: str, staged: bool = False, commit: str = None) -> dict:
+        """비교 화면에 보일 파일의 (이전, 지금) 내용으로 인코딩을 살핀다.
+        {"garbled": 깨져 보일 것 같은지, "best": 추천, "old"/"new": 쪽별 추정(없으면 None)}"""
+        if commit:
+            old, new = self._blob(f"{commit}^:{path}"), self._blob(f"{commit}:{path}")
+        elif staged:
+            old, new = self._blob(f"HEAD:{path}"), self._blob(f":{path}")
+        else:
+            old = self._blob(f":{path}")
+            full = os.path.join(self.workdir, path)
+            new = b""
+            if os.path.isfile(full):
+                with open(full, "rb") as f:
+                    new = f.read(1000000)
+        now = new or old
+        old_guess, new_guess = (guess_encodings(d)[:1] for d in (old, new))
+        return {"garbled": looks_garbled(now), "best": (guess_encodings(now) or [None])[0],
+                "old": old_guess[0] if old_guess else None, "new": new_guess[0] if new_guess else None}
+
     def diff(self, path: str, staged: bool, conflicted: bool = False) -> str:
+        enc = self.encoding_override.get(path)
         if conflicted:
             return self._diff_text("--literal-pathspecs", "diff", "--", path)
         if staged:
-            return self._diff_text("--literal-pathspecs", "diff", "--cached", "--", path)
+            return self._diff_text("--literal-pathspecs", "diff", "--cached", "--", path, encoding=enc)
         # untracked 파일은 diff 가 비어서 나오므로 내용 자체를 보여준다
         fc_new = self._on_paths(["status", "--porcelain"], [path], check=False)
         if fc_new.startswith("??"):
@@ -664,20 +759,26 @@ class GitClient:
                 return tr(f"(디렉터리 전체가 추적되지 않음: {path}\n" \
                       "폴더 자체는 diff 로 보여줄 수 없습니다. 하위 파일을 개별적으로 커밋하거나 .gitignore 를 확인하세요.)")
             try:
-                body = read_text_file(full)
+                if enc:
+                    with open(full, "rb") as f:
+                        body = f.read().decode(enc, "replace")
+                else:
+                    body = read_text_file(full)
             except OSError as e:
                 return tr(f"(파일을 읽을 수 없음: {e})")
             return "".join(f"+{ln}\n" for ln in body.splitlines())
-        return self._diff_text("--literal-pathspecs", "diff", "--", path)
+        return self._diff_text("--literal-pathspecs", "diff", "--", path, encoding=enc)
 
-    def conflict_versions(self, path: str) -> dict:
+    def conflict_versions(self, path: str, encoding: str = None) -> dict:
         """충돌 파일의 base(:1)/ours(:2)/theirs(:3) 버전. 추가/삭제 충돌이라 해당 스테이지가
         없으면 빈 문자열(3-way 충돌 해결 에디터용)."""
         out = {}
         for key, stage in (("base", "1"), ("ours", "2"), ("theirs", "3")):
             proc = subprocess.run(["git", "show", f":{stage}:{path}"], cwd=self.workdir, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
-            out[key] = decode_text(proc.stdout)[0].replace("\r\n", "\n") if proc.returncode == 0 else ""
+            data = proc.stdout if proc.returncode == 0 else b""
+            enc = encoding or (guess_encodings(data) or ["utf-8"])[0]
+            out[key] = data.decode(enc, "replace").replace("\r\n", "\n")
         return out
 
     def _branch_of(self, rev: str) -> str:
@@ -740,29 +841,42 @@ class GitClient:
         self._on_paths(["checkout", f"--{side}"], [path])
         self.stage([path])
 
-    def _mixed_conflict(self, path: str) -> Optional[str]:
-        """두 쪽의 인코딩이 달라(utf-8 / cp949) 합친 파일을 한 인코딩으로 읽을 수 없으면, 저장에 쓸 내 쪽 인코딩."""
+    def is_utf16_conflict(self, path: str) -> bool:
+        return any(self._blob(f":{n}:{path}")[:2] in (b"\xff\xfe", b"\xfe\xff") for n in ("2", "3"))
+
+    def conflict_encodings(self, path: str) -> dict:
+        """충돌 파일의 쪽별 인코딩 추정.
+        {"ours"/"theirs": 인코딩 또는 None(영문뿐), "save": 저장에 쓸 인코딩 또는 None, "warn": 안내할지}"""
+        ours, theirs = ((guess_encodings(self._blob(f":{n}:{path}")) or [None])[0] for n in ("2", "3"))
         with open(os.path.join(self.workdir, path), "rb") as f:
-            if decode_text(f.read())[1] != "latin-1":
-                return None
-        sides = {}
-        for stage in ("2", "3"):
-            proc = subprocess.run(["git", "show", f":{stage}:{path}"], cwd=self.workdir, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
-            sides[stage] = decode_text(proc.stdout)[1]
-        return None if "latin-1" in sides.values() else sides["2"]
+            garbled = looks_garbled(f.read())
+        return {"ours": ours, "theirs": theirs, "save": ours or theirs,
+                "warn": bool(ours and theirs and ours != theirs) or garbled}
 
-    def conflict_text(self, path: str) -> str:
-        """충돌 표시가 든 작업 파일을 편집할 글로 읽는다. 인코딩이 섞였으면 줄마다 읽는다."""
-        full = os.path.join(self.workdir, path)
-        if not self._mixed_conflict(path):
-            return read_text_file(full)
-        with open(full, "rb") as f:
-            return "".join(decode_text(line)[0] for line in f.read().splitlines(True)).replace("\r\n", "\n")
+    def conflict_text(self, path: str, encoding: str = None) -> str:
+        """충돌 표시가 든 작업 파일을 편집할 글로 읽는다. 인코딩을 고르지 않으면 충돌 구간마다 그 쪽 인코딩으로 읽는다."""
+        with open(os.path.join(self.workdir, path), "rb") as f:
+            data = f.read()
+        if encoding:
+            return data.decode(encoding, "replace").replace("\r\n", "\n")
+        sides = self.conflict_encodings(path)
+        ours = sides["ours"] or sides["theirs"] or "utf-8"
+        theirs = sides["theirs"] or ours
+        out, enc = [], ours
+        for line in data.splitlines(True):
+            if line.startswith(b"<<<<<<<"):
+                enc = ours
+            elif line.startswith(b"======="):
+                enc = theirs
+            out.append(line.decode(enc, "replace"))
+            if line.startswith(b">>>>>>>"):
+                enc = ours
+        return "".join(out).replace("\r\n", "\n")
 
-    def resolve_conflict(self, path: str, content: str):
+    def resolve_conflict(self, path: str, content: str, encoding: str = None):
         """해결한 내용을 파일에 쓰고 스테이지한다."""
-        save_text_file(os.path.join(self.workdir, path), content, self._mixed_conflict(path))
+        full = os.path.join(self.workdir, path)
+        save_text_file(full, content, encoding or self.conflict_encodings(path)["save"])
         self.stage([path])
 
     def commit_diff(self, commit_hash: str) -> str:
@@ -787,6 +901,14 @@ class GitClient:
         return files
 
     def commit_file_diff(self, commit_hash: str, path: str) -> str:
+        enc = self.encoding_override.get(path)
+        if enc:
+            proc = subprocess.run(["git", "-c", "core.quotepath=false", "-c", "color.ui=false", "--literal-pathspecs",
+                                   "show", "-m", "--first-parent", "--format=", commit_hash, "--", path],
+                                  cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  creationflags=_NO_WINDOW, env=_git_env())
+            head, mark, body = proc.stdout.partition(b"\n@@")
+            return head.decode("utf-8", "replace") + (mark + body).decode(enc, "replace").replace("\r\n", "\n")
         return self._mixed_text("--literal-pathspecs", "show", "-m", "--first-parent", "--format=", commit_hash, "--", path)
 
     def apply_patch(self, patch_text: str, cached: bool = False, reverse: bool = False):
