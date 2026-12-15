@@ -134,7 +134,20 @@ def _encoding_score(data: bytes, encoding: str) -> float:
 def guess_encodings(data: bytes) -> list:
     """data 를 읽을 수 있는 인코딩을 그럴듯한 순서로. 영문·숫자뿐이면 가릴 것이 없어 빈 목록."""
     if len(data) > 100000:      # 큰 파일은 앞부분만(줄 끝에서 잘라 글자가 끊기지 않게)
-        data = data[:data.rfind(b"\n", 0, 100000) + 1] or data
+        cut = data.rfind(b"\n", 0, 100000)
+        if cut >= 0:
+            data = data[:cut + 1]
+        else:                   # 개행 없는 한 줄짜리 큰 파일도 100KB 까지만(멀티바이트 문자 절단 방지)
+            end = 100000
+            while end > 99990 and data[end - 1] >= 0x80:
+                end -= 1
+            if end == 99990 and data[end - 1] >= 0x80:
+                end = 100000
+                while end > 0 and (data[end - 1] & 0xC0) == 0x80:
+                    end -= 1
+                if end > 0 and data[end - 1] >= 0xC0:
+                    end -= 1
+            data = data[:end or 100000]
     if data.isascii() or b"\0" in data:
         return []
     scored = [(_encoding_score(data, enc), -i, enc) for i, enc in enumerate(ENCODINGS)]
@@ -255,6 +268,7 @@ class GitClient:
         self.notice = ""    # 성공했지만 사용자에게 알려야 하는 말(화면이 보여 주고 비운다)
         self.workdir = os.path.abspath(workdir)
         self._diff_encoding = "utf-8"    # 마지막으로 보여 준 diff 본문의 인코딩(헝크 패치를 같은 바이트로 되돌린다)
+        self._diff_lossy = False         # 인코딩이 섞였거나 손실 디코딩이면 헝크 적용을 막는다
         self.encoding_override = {}      # {경로: 사용자가 고른 인코딩}
 
     # ------------------------------------------------------------------ core
@@ -294,14 +308,19 @@ class GitClient:
         data = subprocess.run(cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               creationflags=_NO_WINDOW, env=_git_env()).stdout
         head, mark, body = data.partition(b"\n@@")
-        text, self._diff_encoding = decode_text(mark + body)
-        if encoding:    # 고른 인코딩이 바이트를 그대로 되돌릴 수 있을 때만(헝크 적용이 내용을 바꾸지 않게)
+        raw = mark + body
+        self._diff_lossy = False
+        if encoding:
             try:
-                picked = (mark + body).decode(encoding)
-                if picked.encode(encoding) == mark + body:
+                picked = raw.decode(encoding)
+                if picked.encode(encoding) == raw:
                     text, self._diff_encoding = picked, encoding
+                else:
+                    text, self._diff_encoding, self._diff_lossy = raw.decode(encoding, "replace"), encoding, True
             except UnicodeError:
-                pass
+                text, self._diff_encoding, self._diff_lossy = raw.decode(encoding, "replace"), encoding, True
+        else:
+            text, self._diff_encoding = decode_text(raw)
         return head.decode("utf-8", "replace") + text
 
     def _mixed_text(self, *args, check=False) -> str:
@@ -722,13 +741,14 @@ class GitClient:
                               stderr=subprocess.PIPE, creationflags=_NO_WINDOW, env=_git_env())
         return proc.stdout if proc.returncode == 0 else b""
 
-    def encoding_info(self, path: str, staged: bool = False, commit: str = None) -> dict:
+    def encoding_info(self, path: str, staged: bool = False, commit: str = None, orig_path: str = None) -> dict:
         """비교 화면에 보일 파일의 (이전, 지금) 내용으로 인코딩을 살핀다.
         {"garbled": 깨져 보일 것 같은지, "best": 추천, "old"/"new": 쪽별 추정(없으면 None)}"""
+        old_path = orig_path or path
         if commit:
-            old, new = self._blob(f"{commit}^:{path}"), self._blob(f"{commit}:{path}")
+            old, new = self._blob(f"{commit}^:{old_path}"), self._blob(f"{commit}:{path}")
         elif staged:
-            old, new = self._blob(f"HEAD:{path}"), self._blob(f":{path}")
+            old, new = self._blob(f"HEAD:{old_path}"), self._blob(f":{path}")
         else:
             old = self._blob(f":{path}")
             full = os.path.join(self.workdir, path)
@@ -862,15 +882,26 @@ class GitClient:
         sides = self.conflict_encodings(path)
         ours = sides["ours"] or sides["theirs"] or "utf-8"
         theirs = sides["theirs"] or ours
+        base = (guess_encodings(self._blob(f":1:{path}")) or [ours])[0]
         out, enc = [], ours
         for line in data.splitlines(True):
             if line.startswith(b"<<<<<<<"):
                 enc = ours
-            elif line.startswith(b"======="):
+                out.append(line.decode("utf-8", "replace"))
+                continue
+            if line.startswith(b"|||||||"):      # diff3 / zdiff3 의 공통 조상 구간
+                enc = base
+                out.append(line.decode("utf-8", "replace"))
+                continue
+            if line.startswith(b"======="):
                 enc = theirs
-            out.append(line.decode(enc, "replace"))
+                out.append(line.decode("utf-8", "replace"))
+                continue
             if line.startswith(b">>>>>>>"):
                 enc = ours
+                out.append(line.decode("utf-8", "replace"))
+                continue
+            out.append(line.decode(enc, "replace"))
         return "".join(out).replace("\r\n", "\n")
 
     def resolve_conflict(self, path: str, content: str, encoding: str = None):
@@ -923,6 +954,8 @@ class GitClient:
         if reverse:
             args.append("-R")
         args.append("-")
+        if self._diff_lossy:
+            raise GitError(args, 1, "", tr("인코딩이 섞였거나 손실이 있어 헝크 단위로 적용할 수 없습니다. 파일 단위로 처리하세요."))
         cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
         head, mark, body = patch_text.partition("\n@@")    # 머리글은 utf-8, 본문은 파일의 인코딩
         data = head.encode("utf-8") + (mark + body).encode(self._diff_encoding)

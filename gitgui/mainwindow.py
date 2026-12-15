@@ -1685,7 +1685,7 @@ class MainWindow(QMainWindow):
         self.diff_panel.show_text(text, path=None if fc.conflicted else fc.path, staged=staged)
         self._wt_diff = (view, fc.path)     # 새로고침 뒤에 같은 파일을 다시 보여 준다
         if not fc.conflicted:
-            self._note_encoding(fc.path, lambda: self._show_wt_diff(view), staged=staged)
+            self._note_encoding(fc.path, lambda: self._show_wt_diff(view), staged=staged, orig_path=fc.orig_path)
 
     def _hunk_action(self, action: str, path: str, patch: str):
         if not self.client:
@@ -2542,13 +2542,13 @@ class MainWindow(QMainWindow):
             text = str(e)
         self._wt_diff = None
         self.diff_panel.show_text(text)
-        self._note_encoding(fc.path, lambda: self._show_commit_file_diff(view), commit=self._current_commit)
+        self._note_encoding(fc.path, lambda: self._show_commit_file_diff(view), commit=self._current_commit, orig_path=fc.orig_path)
 
-    def _note_encoding(self, path, reshow, staged=False, commit=None):
+    def _note_encoding(self, path, reshow, staged=False, commit=None, orig_path=None):
         """파일의 글자가 깨질 것 같으면 비교 화면에 알리고 인코딩을 추천한다."""
         chosen = self.client.encoding_override.get(path)
         try:
-            info = self.client.encoding_info(path, staged=staged, commit=commit)
+            info = self.client.encoding_info(path, staged=staged, commit=commit, orig_path=orig_path)
         except OSError:
             return
         old, new = info["old"], info["new"]

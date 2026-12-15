@@ -175,7 +175,7 @@ def build_partial_patch(file_header: str, raw: list, selected: set, reverse: boo
     for i, line in enumerate(raw[1:], start=1):
         tag = line[:1]
         if tag == "\\":                       # "\ No newline at end of file" 은 앞 줄을 따라감
-            if prev_kept:
+            if prev_kept and out:
                 out[-1][2] = line
             continue
         prev_kept = True
@@ -656,9 +656,13 @@ class SideBySideDiffView(QWidget):
             lines = lines[:-1]
         for line in lines:
             # 헝크 안에서는 "diff " 만 새 파일의 시작이다. "---"/"+++" 로 시작해도 지운/더한 본문 줄이다.
-            if line.startswith("diff ") or (cur_hunk_start is None and line.startswith(
-                    ("index ", "+++", "---", "new file", "deleted file", "similarity ", "rename ",
-                     "old mode", "new mode"))):
+            # untracked 파일(cur_hunk_start is None, header_lines 없음)의 "+ ++i" → "+++i" 도 헤더로 오인하지 않는다.
+            is_meta = cur_hunk_start is None and (
+                line.startswith(("index ", "new file", "deleted file", "similarity ", "rename ",
+                                 "old mode", "new mode", "+++ b/", "+++ /dev/null", "--- a/", "--- /dev/null"))
+                or (bool(header_lines) and line.startswith(("+++ ", "--- ")))
+            )
+            if line.startswith("diff ") or is_meta:
                 flush()
                 close_hunk(len(left) - 1)
                 if not hunks:
@@ -1391,9 +1395,14 @@ class ConflictResolveDialog(QDialog):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             self._read_combo.setCurrentIndex(self._read_index)
             return
-        self._read_index = index
         name = self._read_combo.itemData(index)
-        versions, merged = self._enc["reload"](name)
+        try:
+            versions, merged = self._enc["reload"](name)
+        except OSError as e:
+            QMessageBox.critical(self, tr("오류"), str(e))
+            self._read_combo.setCurrentIndex(self._read_index)
+            return
+        self._read_index = index
         for pane, key in zip(self._panes, ("base", "ours", "theirs")):
             pane.findChild(QPlainTextEdit).setPlainText(versions[key] or tr("(없음 — 추가/삭제된 쪽)"))
         self._texts = (versions["ours"], versions["theirs"])

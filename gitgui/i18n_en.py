@@ -20,6 +20,7 @@ EN = {
     "고른 인코딩 {} 로 보는 중입니다.": "Showing with the selected encoding {}.",
     "인코딩이 바뀐 파일이라 글자가 깨질 수 있습니다. 이전 {} → 지금 {}.": "The file encoding changed, so characters may look garbled. Before {} → now {}.",
     "추천: {} — 오른쪽에서 고르세요.": "Recommended: {} — choose it on the right.",
+    "인코딩이 섞였거나 손실이 있어 헝크 단위로 적용할 수 없습니다. 파일 단위로 처리하세요.": "Cannot apply by hunk because encodings are mixed or lossy. Handle this file as a whole.",
     "UTF-16 글 파일이라 git 이 바이너리로 봅니다. 줄 단위로 합칠 수 없으니 한쪽을 고르세요.": "This is a UTF-16 text file, so git treats it as binary. It cannot be merged line by line; choose one side.",
     "다음 커밋에서 충돌이 났습니다. '충돌 해결…'을 눌러 이어서 처리하세요.": "The next commit has a conflict. Press Resolve Conflict… to continue.",
     "해결한 결과가 바뀐 것이 없어 커밋할 것이 없습니다. '건너뛰기'를 누르세요.": "The resolved result has no changes, so there is nothing to commit. Press Skip.",
