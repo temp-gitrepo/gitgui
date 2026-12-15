@@ -2,6 +2,8 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "얕은 복제라 이전 커밋이 없어 마지막 커밋을 취소할 수 없습니다.": "This is a shallow clone without the previous commit, so the last commit cannot be undone.",
+    "분리된 HEAD 의 첫 커밋은 취소할 수 없습니다.": "The first commit cannot be undone on a detached HEAD.",
     "보관한 변경을 되돌리다 충돌이 났습니다. '충돌 해결…'로 처리하세요. 보관본은 stash 목록에 남아 있습니다.": "Restoring the stashed changes caused a conflict. Use Resolve Conflict…. The stash is still in the list.",
     "다음 파일은 스테이지해 둔 내용이 사라집니다(디스크의 지금 내용은 남음):": "The staged snapshot of these files will be lost (the current file on disk stays):",
     "안에 다른 Git 저장소가 있습니다. 그 저장소의 커밋 이력까지 사라집니다:": "This contains another Git repository. Its commit history will be lost too:",

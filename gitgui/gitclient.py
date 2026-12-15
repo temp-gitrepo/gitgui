@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import shlex
@@ -94,10 +95,10 @@ ENCODINGS = ("utf-8", "cp949", "cp932", "gbk", "latin-1")
 _COMMON_HANZI = set("的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经")
 
 
-def _encoding_score(data: bytes, encoding: str) -> float:
+def _encoding_score(data: bytes, encoding: str, partial: bool = False) -> float:
     """data 를 encoding 으로 읽었을 때 그 말의 글처럼 보이는 정도. 읽을 수 없으면 -1."""
     try:
-        text = data.decode(encoding)
+        text = codecs.getincrementaldecoder(encoding)().decode(data, not partial)
     except UnicodeDecodeError:
         return -1.0
     if encoding == "utf-8":     # 우연히 utf-8 로 읽히는 다른 인코딩은 거의 없다
@@ -134,24 +135,14 @@ def _encoding_score(data: bytes, encoding: str) -> float:
 
 def guess_encodings(data: bytes) -> list:
     """data 를 읽을 수 있는 인코딩을 그럴듯한 순서로. 영문·숫자뿐이면 가릴 것이 없어 빈 목록."""
-    if len(data) > 100000:      # 큰 파일은 앞부분만(줄 끝에서 잘라 글자가 끊기지 않게)
+    partial = False
+    if len(data) > 100000:      # 큰 파일은 앞부분만. 줄 끝이 없으면 끝의 잘린 글자는 점수 함수가 버린다
         cut = data.rfind(b"\n", 0, 100000)
-        if cut >= 0:
-            data = data[:cut + 1]
-        else:                   # 개행 없는 한 줄짜리 큰 파일도 100KB 까지만(멀티바이트 문자 절단 방지)
-            end = 100000
-            while end > 99990 and data[end - 1] >= 0x80:
-                end -= 1
-            if end == 99990 and data[end - 1] >= 0x80:
-                end = 100000
-                while end > 0 and (data[end - 1] & 0xC0) == 0x80:
-                    end -= 1
-                if end > 0 and data[end - 1] >= 0xC0:
-                    end -= 1
-            data = data[:end or 100000]
+        partial = cut < 0
+        data = data[:100000 if partial else cut + 1]
     if data.isascii() or b"\0" in data:
         return []
-    scored = [(_encoding_score(data, enc), -i, enc) for i, enc in enumerate(ENCODINGS)]
+    scored = [(_encoding_score(data, enc, partial), -i, enc) for i, enc in enumerate(ENCODINGS)]
     return [enc for score, _, enc in sorted(scored, reverse=True) if score >= 0]
 
 
@@ -890,25 +881,20 @@ class GitClient:
         ours = sides["ours"] or sides["theirs"] or "utf-8"
         theirs = sides["theirs"] or ours
         base = (guess_encodings(self._blob(f":1:{path}")) or [ours])[0]
-        out, enc = [], ours
+        out, enc, inside = [], ours, False
         for line in data.splitlines(True):
+            mark = True
             if line.startswith(b"<<<<<<<"):
-                enc = ours
-                out.append(line.decode("utf-8", "replace"))
-                continue
-            if line.startswith(b"|||||||"):      # diff3 / zdiff3 의 공통 조상 구간
+                enc, inside = ours, True
+            elif inside and line.startswith(b"|||||||"):      # diff3 / zdiff3 의 공통 조상 구간
                 enc = base
-                out.append(line.decode("utf-8", "replace"))
-                continue
-            if line.startswith(b"======="):
+            elif inside and line.startswith(b"======="):
                 enc = theirs
-                out.append(line.decode("utf-8", "replace"))
-                continue
-            if line.startswith(b">>>>>>>"):
-                enc = ours
-                out.append(line.decode("utf-8", "replace"))
-                continue
-            out.append(line.decode(enc, "replace"))
+            elif inside and line.startswith(b">>>>>>>"):
+                enc, inside = ours, False
+            else:
+                mark = False
+            out.append(line.decode("utf-8" if mark else enc, "replace"))
         return "".join(out).replace("\r\n", "\n")
 
     def resolve_conflict(self, path: str, content: str, encoding: str = None):
@@ -996,7 +982,7 @@ class GitClient:
         if not paths:
             return
         if not self.head_hash():        # 첫 커밋 전(HEAD 없음)에는 restore/reset 이 모두 실패한다
-            self._on_paths(["rm", "-r", "--cached", "--quiet"], paths)
+            self._on_paths(["rm", "-r", "-f", "--cached", "--quiet"], paths)     # --cached 라 디스크는 그대로
             return
         # git 2.23+ : restore --staged. 실패하면 reset 으로 폴백.
         try:
@@ -1041,6 +1027,11 @@ class GitClient:
     def undo_last_commit(self) -> str:
         """마지막 커밋 취소(변경은 스테이지에 그대로 남김). 첫 커밋(부모 없음)도 지원."""
         if not self._run("rev-parse", "-q", "--verify", "HEAD~1", check=False).strip():
+            # 얕은 복제는 이전 커밋이 있어도 내려받지 않았다. 원본 머리글의 parent 로 가린다
+            if "\nparent " in self._run("cat-file", "-p", "HEAD").split("\n\n", 1)[0]:
+                raise GitError(["reset"], 1, "", tr("얕은 복제라 이전 커밋이 없어 마지막 커밋을 취소할 수 없습니다."))
+            if not self._run("symbolic-ref", "-q", "HEAD", check=False).strip():    # 지우면 저장소가 깨진다
+                raise GitError(["update-ref"], 1, "", tr("분리된 HEAD 의 첫 커밋은 취소할 수 없습니다."))
             return self._run("update-ref", "-d", "HEAD")
         return self._run("reset", "--soft", "HEAD~1")
 
