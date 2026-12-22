@@ -90,6 +90,9 @@ ICON = {
     "green": "#2da44e", "blue": "#388bfd", "orange": "#e8801a", "red": "#e5484d",
     "purple": "#8957e5", "gray": "#8b96a5", "yellow": "#d9a21b",
 }
+# 작성자 아바타 원 색(이름을 해시해 고른다)
+AVATAR = ["#5b8def", "#2da44e", "#e5484d", "#c9803a", "#8957e5",
+          "#1fa6b8", "#4fa66a", "#e8801a", "#d6479a", "#7a8b6f"]
 
 # 글꼴 후보: 앞에서부터 있는 것을 쓴다(Windows 와 우분투 chroot 의 나눔 글꼴 모두에서 동작).
 UI_FONTS = ["Segoe UI", "Malgun Gothic", "맑은 고딕", "NanumGothic", "Noto Sans CJK KR",

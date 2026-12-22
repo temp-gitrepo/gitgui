@@ -37,7 +37,7 @@ _FILE_STATUS_STYLE = {
 def status_icon(code: str, size: int = 14) -> QIcon:
     """파일 상태 한 글자 코드를 색 배지 아이콘으로: 목록 텍스트("수정"/"추가" 등)를
     그대로 두고 아이콘만 덧붙여 한눈에 구분되게 한다(가시성 보강)."""
-    color, symbol = _FILE_STATUS_STYLE.get(code, ("#8b949e", "?"))
+    color, symbol = _FILE_STATUS_STYLE.get(code, (theme.ICON["gray"], "?"))
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -55,15 +55,11 @@ def status_icon(code: str, size: int = 14) -> QIcon:
     return QIcon(pix)
 
 
-_AVATAR_COLORS = ["#5b8def", "#2da44e", "#e5484d", "#c9803a", "#8957e5",
-                 "#1fa6b8", "#4fa66a", "#e8801a", "#d6479a", "#7a8b6f"]
-
-
 def avatar_pixmap(name: str, size: int = 40) -> QPixmap:
     """작성자 이름을 해시한 색 원 안에 이니셜을 넣은 간단한 아바타(네트워크 없이 로컬 생성)."""
     name = (name or "?").strip()
     seed = sum(ord(ch) for ch in name) if name else 0
-    color = _AVATAR_COLORS[seed % len(_AVATAR_COLORS)]
+    color = theme.AVATAR[seed % len(theme.AVATAR)]
     pix = QPixmap(size, size)
     pix.fill(Qt.transparent)
     p = QPainter(pix)
@@ -143,7 +139,9 @@ def action_icon(kind: str, size: int = 32) -> QIcon:
             _arrow(p, 16, 20, 2, I["orange"])
     elif kind == "open":
         _stroke(p, I["blue"], 2.2)
-        p.setBrush(QColor(56, 139, 253, 45))
+        fill = QColor(I["blue"])
+        fill.setAlpha(45)
+        p.setBrush(fill)
         p.drawPolygon(QPolygonF([QPointF(4, 8), QPointF(12, 8), QPointF(15, 11), QPointF(28, 11),
                                  QPointF(28, 26), QPointF(4, 26)]))
     elif kind == "refresh":
@@ -1832,13 +1830,16 @@ class GraphDelegate(QStyledItemDelegate):
         parsed = _parse_refs(commit.refs)
         # 같은 이름의 로컬과 원격(origin/x)이 같은 커밋에 있으면 배지를 하나로 합친다:
         # 원격 이름 뒤에 "(로컬)" 을 붙여 두 브랜치가 같은 자리에 있음을 가장 좁은 칸으로 알린다.
-        remote_of = {n.split("/", 1)[-1]: n for n, k in parsed if k == "remote"}
+        remote_of = {}      # 같은 이름이 여러 원격에 있으면 origin 쪽과 합친다
+        for n, k in parsed:
+            if k == "remote" and (n.split("/", 1)[-1] not in remote_of or n.startswith("origin/")):
+                remote_of[n.split("/", 1)[-1]] = n
         merged = {n for n, k in parsed if k in ("head", "local") and n in remote_of}
         refs = []
         behind = getattr(commit, "behind", 0)
         for n, k in parsed:
             lag = f" ↓{behind}" if k == "head" and behind else ""   # 추적 원격보다 뒤처진 커밋 수
-            if k == "remote" and n.split("/", 1)[-1] in {m for m in merged}:
+            if k == "remote" and n in {remote_of[m] for m in merged}:   # 합친 배지에 든 원격만 뺀다(upstream/x 등은 남긴다)
                 continue
             if k in ("head", "local") and n in merged:
                 rn = remote_of[n]

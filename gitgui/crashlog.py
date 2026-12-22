@@ -39,4 +39,7 @@ def install():
         default_hook(exc_type, exc_value, exc_tb)
 
     sys.excepthook = _hook
-    return log_path()
+    try:
+        return log_path()
+    except OSError:     # 로그 폴더를 만들 수 없어도(쓰기 금지 홈 등) 앱은 떠야 한다
+        return ""

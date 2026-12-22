@@ -343,7 +343,7 @@ class GitClient:
             out = self._run(*args, stdin_text=stdin_text)
             return True, out
         except GitError as e:
-            return False, f"{e}\n{e.stdout}"
+            return False, f"{e}\n{e.stdout}" if e.stderr.strip() else str(e)   # stderr 가 비면 메시지가 곧 stdout 이다
 
     def _run_streaming(self, *args, on_progress=None, check=True) -> str:
         """fetch/pull/push 처럼 오래 걸리고 진행률(%)을 내보내는 명령용.
@@ -380,6 +380,8 @@ class GitClient:
         path = os.path.abspath(path)
         if os.path.basename(path) == ".git":      # .git 폴더를 고른 것은 그 저장소를 고른 것
             path = os.path.dirname(path)
+        if not os.path.isdir(path):               # 없는 폴더(초기화 안 한 서브모듈 등)에서 git 을 부르면 FileNotFoundError
+            return None
         try:
             return GitClient(path)._run("rev-parse", "--show-toplevel", check=False).strip() or None
         except (NotADirectoryError, PermissionError):
@@ -1018,11 +1020,14 @@ class GitClient:
 
     def clean_preview(self) -> list:
         """git clean 으로 지워질 추적 안 되는 파일/폴더 목록(실제로 지우지 않음)."""
-        out = self._run("clean", "-nd")
-        return [l[len("Would remove "):] for l in out.splitlines() if l.startswith("Would remove ")]
+        # "clean -n" 의 "Would remove" 문장은 git 이 한국어로 번역하면 못 읽는다. 목록은 ls-files 로 만든다.
+        out = self._run("ls-files", "-z", "--others", "--directory", "--exclude-standard")
+        return [p for p in out.split("\0")      # clean -d 는 안에 든 다른 저장소를 지우지 않는다
+                if p and not os.path.exists(os.path.join(self.workdir, p.rstrip("/"), ".git"))]
 
-    def clean(self) -> str:
-        return self._run("clean", "-fd")
+    def clean(self, paths) -> str:
+        """확인 창에 보여 준 것만 지운다(그 뒤에 생긴 파일까지 지우지 않게)."""
+        return self._on_paths(["clean", "-fd"], paths)
 
     def undo_last_commit(self) -> str:
         """마지막 커밋 취소(변경은 스테이지에 그대로 남김). 첫 커밋(부모 없음)도 지원."""

@@ -288,10 +288,12 @@ function Wait-Release($repo, $tag, $sha) {
 
 function Pip-Install($python) {
     Say "`npip 와 패키지 설치 중..." Cyan
-    & $python -m pip install --upgrade pip
+    # 프록시 옵션은 pip 자체를 올릴 때도 써야 한다(먼저 묻지 않으면 프록시 PC 에서 첫 명령이 멈춘다)
     $extra = Read-Host "pip 추가 옵션(프록시·저장소 등, 없으면 Enter. 예: --proxy http://주소:포트)"
-    $a = @("-m", "pip", "install", "-r", $Req)
-    if ($extra) { $a += ($extra -split "\s+") }
+    $opts = if ($extra) { @($extra -split "\s+") } else { @() }
+    $up = @("-m", "pip", "install", "--upgrade", "pip") + $opts
+    & $python @up
+    $a = @("-m", "pip", "install", "-r", $Req) + $opts
     & $python @a
     if ($LASTEXITCODE) { Say "패키지 설치에 실패했습니다. 위 오류를 확인하세요." Red; return }
     & $python -c "import PySide6;print('PySide6', PySide6.__version__, '설치됨')"

@@ -173,8 +173,10 @@ install_env() {
 
 pip_install() {
     say; say "pip 와 패키지 설치 중..."
-    "$1" -m pip install --upgrade pip
+    # 프록시 옵션은 pip 자체를 올릴 때도 써야 한다(먼저 묻지 않으면 프록시 PC 에서 첫 명령이 멈춘다)
     read -r -p "pip 추가 옵션(프록시·저장소 등, 없으면 Enter): " extra
+    # shellcheck disable=SC2086
+    "$1" -m pip install --upgrade pip $extra
     # shellcheck disable=SC2086
     "$1" -m pip install -r "$REQ" $extra || { err "패키지 설치에 실패했습니다. 위 오류를 확인하세요."; return; }
     "$1" -c 'import PySide6;print("PySide6", PySide6.__version__, "설치됨")'

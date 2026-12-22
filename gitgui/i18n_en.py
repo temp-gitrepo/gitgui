@@ -341,6 +341,7 @@ EN = {
     '추적 중지': 'Stop tracking',
     '다음 파일을 git 추적에서 뺍니다(디스크 파일은 남음):\n': 'These files will be removed from git tracking (files on disk stay):\n',
     '정리할 파일 찾는 중': 'Finding files to clean',
+    '커밋 내용 읽는 중': 'Reading commit contents',
     '정리 실패': 'Clean failed',
     '정리': 'Clean',
     '지울 추적 안 되는 파일이 없습니다.': 'There are no untracked files to delete.',

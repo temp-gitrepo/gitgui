@@ -1241,9 +1241,9 @@ class MainWindow(QMainWindow):
         on_step(4, total, tr("진행 중인 작업 확인 중"))
         op = client.current_operation()
         subs, worktrees = client.submodules(), client.worktree_list()   # 화면 스레드에서 git 을 부르지 않게 여기서 읽는다
-        changed = st.unstaged or st.staged or st.conflicts
+        stash_ids = client.stash_ids() if stashes else {}
         return {"st": st, "refs": refs, "stashes": stashes, "commits": commits, "op": op, "head": head,
-                "log_error": log_error, "submodules": subs, "worktrees": worktrees}
+                "log_error": log_error, "submodules": subs, "worktrees": worktrees, "stash_ids": stash_ids}
 
     def _apply_refresh(self, data: dict):
         st, refs, stashes = data["st"], data["refs"], data["stashes"]
@@ -1277,6 +1277,7 @@ class MainWindow(QMainWindow):
         self._apply_highlight()
         self.log_view.graph_min = self.log_model.graph_width * GraphDelegate.COL_W + 300
         self.log_view.fit_message_column()
+        self._shown_stashes = data["stash_ids"]
         self._populate_tree(refs, stashes, data["submodules"], data["worktrees"])
         if commits:
             # 현재 위치(HEAD, 변경이 있으면 맨 위 '작업 트리' 행)를 골라 첫 줄에 오게 한다.
@@ -1386,7 +1387,6 @@ class MainWindow(QMainWindow):
                     it.setCheckState(0, Qt.Checked if checked else Qt.Unchecked)
             for kind in ("local", "remote"):
                 self._update_root_checkstate(roots[kind])
-            self._shown_stashes = self.client.stash_ids() if stashes else {}
             for ref, subject in stashes:
                 it = QTreeWidgetItem(stash_root, [f"{ref}: {subject}"])
                 it.setData(0, Qt.UserRole, ("stash", ref))
@@ -1951,7 +1951,7 @@ class MainWindow(QMainWindow):
             if not ok:
                 return
             mode = modes[labels.index(choice)]
-            self.settings.setValue("pull_mode", mode)
+            self._set("pull_mode", mode)
         elif QMessageBox.question(self, "Pull", tr("정말 Pull 하시겠습니까?")) != QMessageBox.Yes:
             return
         self._async(lambda on_progress=None:
@@ -2375,7 +2375,7 @@ class MainWindow(QMainWindow):
                                + "\n".join(targets[:40]) + ("\n…" if len(targets) > 40 else ""),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes \
                 and self._really_delete(targets):
-            self._do(self.client.clean)
+            self._do(lambda: self.client.clean(targets))
 
     def _undo_last_commit(self):
         if self.client and QMessageBox.question(
@@ -2463,11 +2463,12 @@ class MainWindow(QMainWindow):
         self._wt_diff = None
         self.right_stack.setCurrentWidget(self.commit_page)
         self._render_commit_detail(c)
-        try:
-            files = self.client.commit_files(c.hash)
-            text = self.client.commit_diff(c.hash)
-        except GitError as e:
-            files, text = [], str(e)
+        client = self.client    # 큰 커밋(머지 등)은 diff 가 오래 걸리므로 진행 팝업이 뜨는 백그라운드로 읽는다
+        ok, res = run_blocking(self, lambda: (client.commit_files(c.hash), client.commit_diff(c.hash)),
+                               tr("커밋 내용 읽는 중"))
+        if client is not self.client or self._current_commit != c.hash:    # 기다리는 사이 다른 커밋·저장소를 골랐다
+            return
+        files, text = res if ok else ([], res)
         self.commit_files_model.set_items(files)
         self._apply_commit_file_filter()
         self.diff_panel.show_text(text)
@@ -2726,8 +2727,8 @@ class MainWindow(QMainWindow):
                  tr("Hard — 작업 파일 변경까지 모두 버림")]
         choice, ok = QInputDialog.getItem(self, tr("리셋"), tr(f"현재 브랜치를 {c.short} 로 리셋하는 방식:"),
                                           modes, 0, False)
-        if ok:
-            self._reset_to(c.hash, "--" + choice.split(" ")[0].lower())
+        if ok:    # 번역 문구를 쪼개 읽지 않고 고른 순서로 방식을 정한다
+            self._reset_to(c.hash, ("--mixed", "--soft", "--hard")[modes.index(choice)])
 
     def _edit_head_message(self, c: Commit):
         if c.hash != self.client.head_hash():
@@ -2789,7 +2790,8 @@ class MainWindow(QMainWindow):
     def _reset_to(self, rev, mode):
         warn = tr("\n\n작업트리 변경이 모두 사라집니다!") if mode == "--hard" else ""
         if QMessageBox.question(self, tr("리셋"),
-                                tr(f"현재 브랜치를 {rev[:9]} 로 {mode} 리셋합니다.{warn}")) == QMessageBox.Yes:
+                                tr(f"현재 브랜치를 {rev[:9]} 로 {mode} 리셋합니다.{warn}"),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:   # 기본 버튼은 "아니오"
             self._do(lambda: self.client.reset(rev, mode))
 
     # --------------------------------------------------------- geometry
