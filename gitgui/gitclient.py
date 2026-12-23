@@ -645,8 +645,8 @@ class GitClient:
 
     def config_set(self, key: str, value: str, scope: str = "local"):
         if value == "":
-            return self._run("config", f"--{scope}", "--unset", key, check=False)
-        return self._run("config", f"--{scope}", key, value)
+            return self._run("config", f"--{scope}", "--unset-all", key, check=False)
+        return self._run("config", f"--{scope}", "--replace-all", key, value)    # 같은 키가 여러 줄이면 하나로 합친다
 
     def config_path(self, scope: str) -> str:
         """설정 파일 경로: local=.git/config, global=~/.gitconfig."""
@@ -889,6 +889,14 @@ class GitClient:
         return {"garbled": looks_garbled(now), "best": (guess_encodings(now) or [None])[0],
                 "old": old_guess[0] if old_guess else None, "new": new_guess[0] if new_guess else None}
 
+    def _stageable_diff(self, opts: list, path: str, enc) -> str:
+        """헝크를 적용할 수 있게 변환(textconv)하지 않은 내용을 보인다. 문서처럼 바이너리면 변환한 글을 보인다."""
+        args = ["--literal-pathspecs", "diff", *opts, *_DIFF_OPTS]
+        text = self._diff_text(*args, "--no-textconv", "--", path, encoding=enc)
+        if "\nBinary files " in text and "\n@@ " not in text:
+            return self._diff_text(*args, "--", path, encoding=enc)
+        return text
+
     def diff(self, path: str, staged: bool, conflicted: bool = False) -> str:
         enc = self.encoding_override.get(path)
         # 앞뒤 줄이 3줄보다 적으면(diff.context=0 설정) 헝크를 적용할 수 없다
@@ -897,7 +905,7 @@ class GitClient:
         if conflicted:
             return self._diff_text("--literal-pathspecs", "diff", *_DIFF_OPTS, "--", path)
         if staged:
-            return self._diff_text("--literal-pathspecs", "diff", "--cached", around, *_DIFF_OPTS, "--", path, encoding=enc)
+            return self._stageable_diff(["--cached", around], path, enc)
         # untracked 파일은 diff 가 비어서 나오므로 내용 자체를 보여준다
         fc_new = self._on_paths(["status", "--porcelain"], [path], check=False)
         if fc_new.startswith("??"):
@@ -923,7 +931,7 @@ class GitClient:
             except OSError as e:
                 return tr(f"(파일을 읽을 수 없음: {e})")
             return "".join(f"+{ln}\n" for ln in (body[:-1] if body.endswith("\n") else body).split("\n") if body)
-        return self._diff_text("--literal-pathspecs", "diff", around, *_DIFF_OPTS, "--", path, encoding=enc)
+        return self._stageable_diff([around], path, enc)
 
     def conflict_versions(self, path: str, encoding: str = None) -> dict:
         """충돌 파일의 base(:1)/ours(:2)/theirs(:3) 버전. 추가/삭제 충돌이라 해당 스테이지가
@@ -1352,13 +1360,13 @@ class GitClient:
         return self._checkout_keeping_changes(*args)
 
     def create_branch(self, name: str, start_point: str = "HEAD"):
-        return self._run("branch", name, start_point)
+        return self._run("branch", "--", name, start_point)    # --: "-D" 같은 이름을 옵션으로 읽지 않게
 
     def delete_branch(self, name: str, force=False):
         return self._run("branch", "-D" if force else "-d", name)
 
     def rename_branch(self, old: str, new: str):
-        return self._run("branch", "-m", old, new)
+        return self._run("branch", "-m", "--", old, new)
 
     # ---------------------------------------------------------- integrate
     def _branch_first(self, ref: str) -> str:
@@ -1390,7 +1398,7 @@ class GitClient:
 
     def format_patch(self, commit_hash: str, out_dir: str) -> str:
         """커밋 하나를 .patch 파일로 저장하고 만든 파일 경로를 돌려준다."""
-        return self._run("format-patch", "-1", commit_hash, "-o", out_dir).strip()
+        return self._run("format-patch", "-1", "--no-cover-letter", commit_hash, "-o", out_dir).strip()
 
     def rebase(self, upstream: str):
         args = ["-c", "rebase.autoStash=true", "rebase", self._branch_first(upstream)]
@@ -1468,17 +1476,31 @@ class GitClient:
         merged = self._run("rev-parse", "-q", "--verify", f"{commit_hash}^2", check=False).strip()
         return ["-m", "1"] if merged else []
 
+    def _apply_commit(self, op: str, commit_hash: str, *opts) -> str:
+        """cherry-pick / revert. 이미 반영된 변경이라 할 일이 없으면 멈춘 상태를 풀고 그렇게 알린다."""
+        busy = self.current_operation()
+        try:
+            return self._run(op, *opts, *self._mainline(commit_hash), commit_hash)
+        except GitError as e:
+            stopped = self.current_operation() == op     # 변경 때문에 거부된 것이면 진행 중이 아니고 stderr 에 이유가 있다
+            if busy or self.unmerged() or not (stopped or not e.stderr.strip()) \
+                    or self._run("diff", "--cached", "--name-only", check=False).strip():
+                raise
+            if stopped:
+                self._run(op, "--skip")
+            raise GitError([op], 1, "", tr("이미 현재 브랜치에 반영된 변경이라 바뀔 것이 없습니다.")) from None
+
     def cherry_pick(self, commit_hash: str):
-        return self._run("cherry-pick", *self._mainline(commit_hash), commit_hash)
+        return self._apply_commit("cherry-pick", commit_hash)
 
     def reset(self, target: str, mode="--mixed"):
         return self._run("reset", mode, target)
 
     def revert(self, commit_hash: str):
-        return self._run("revert", "--no-edit", *self._mainline(commit_hash), commit_hash)
+        return self._apply_commit("revert", commit_hash, "--no-edit")
 
     def tag(self, name: str, target: str = "HEAD"):
-        return self._run("tag", name, target)
+        return self._run("-c", "tag.gpgSign=false", "tag", "--", name, target)    # 서명 태그는 설명이 필요해 이름만으로 만들 수 없다
 
     # ---------------------------------------------------------------- stash
     def stash_push(self, message: str = "", include_untracked=True):

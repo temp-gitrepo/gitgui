@@ -2,6 +2,7 @@
 """영어 사전. 키 = 코드의 한국어 원문, {} = 값이 들어갈 자리."""
 
 EN = {
+    "이미 현재 브랜치에 반영된 변경이라 바뀔 것이 없습니다.": "This change is already on the current branch, so there is nothing to apply.",
     "고른 파일에 커밋할 변경이 없습니다.": "The selected files have no changes to commit.",
     "수정한 결과가 이전 커밋과 같아 빈 커밋이 됩니다. 스테이지한 변경을 확인하세요.": "The amended result would be an empty commit. Check the staged changes.",
     "얕은 복제라 이전 커밋이 없어 마지막 커밋을 취소할 수 없습니다.": "This is a shallow clone without the previous commit, so the last commit cannot be undone.",

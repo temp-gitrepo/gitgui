@@ -77,7 +77,8 @@ mount_all() {
     for b in "$@"; do
         [ -d "$b" ] || continue
         mkdir -p "$ROOT$b"
-        mountpoint -q "$ROOT$b" || mount --rbind "$b" "$ROOT$b"
+        # rslave: 이것이 없으면 여기서 해제할 때 호스트의 원래 디스크(/mnt/hdd 등)까지 해제된다(16.04 이후)
+        mountpoint -q "$ROOT$b" || { mount --rbind "$b" "$ROOT$b" && mount --make-rslave "$ROOT$b"; }
     done
     cp /etc/resolv.conf "$ROOT/etc/resolv.conf"
     ' _ "$ROOT" $BINDS || return 1

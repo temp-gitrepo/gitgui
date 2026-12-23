@@ -582,6 +582,7 @@ class MainWindow(QMainWindow):
 
     def _stash_action(self, action: str, ref: str, msg: str = ""):
         """action: "apply" / "pop" / "drop". 툴바·펼침 메뉴·왼쪽 트리가 모두 여기를 부른다."""
+        msg = msg.replace("<", "‹").replace(">", "›")    # 설명에 <b> 같은 글자가 있으면 확인 창이 서식으로 읽는다
         title, question = {
             "apply": (tr("스태시 적용"), tr(f"이 스태시를 적용할까요?\n{ref}  {msg}")),
             "pop": (tr("스태시 꺼내기"), tr(f"이 스태시를 적용하고 목록에서 지울까요?\n{ref}  {msg}")),
@@ -923,6 +924,8 @@ class MainWindow(QMainWindow):
             groups = json.loads(self.settings.value("repo_groups", "{}") or "{}")
         except ValueError:
             return {}
+        if not isinstance(groups, dict):
+            return {}
         # 같은 저장소가 경로 표기만 달라(심볼릭 링크 등) 그룹 안에 여러 번 들어 있으면 처음 것만 남긴다.
         # (남겨 두면 "그룹에서 빼기" 가 글자가 같은 하나만 지워 나머지가 그대로 보인다.)
         seen, changed = set(), False
@@ -1099,6 +1102,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(tr("목록 상태 다시 읽기"), self._reload_repo_statuses)
         menu.exec(self.repo_list.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     @staticmethod
     def _dot_icon(color: str) -> QIcon:
@@ -1323,13 +1327,13 @@ class MainWindow(QMainWindow):
         # 업스트림이 없으면 "지금 내가 있는 곳"이 로컬에만 있다는 뜻 — 색만으로는
         # 구분이 안 된다는 피드백이 있어 글자로 명시한다.
         if st.upstream:
-            up = f"  ⟶ {st.upstream}"
+            up = f"  ⟶ {html.escape(st.upstream)}"
         else:
             # 색 띠 + 글자를 함께 쓴다(강조 규칙 3)
             up = (tr(f'  <span style="color:{theme.c("warning")}; background-color:{theme.c("warning_soft")};'
                   f' font-weight:bold;">&nbsp;로컬 전용 — 원격에 없음&nbsp;</span>'))
         self.status_label.setText(
-            tr(f"브랜치: {st.branch}{up}  {' '.join(ab)}   "
+            tr(f"브랜치: {html.escape(st.branch)}{up}  {' '.join(ab)}   "
             f"변경 {len(st.unstaged)} · 스테이지 {len(st.staged)} · 충돌 {len(st.conflicts)}"))
 
         self._current_op = op
@@ -1785,6 +1789,7 @@ class MainWindow(QMainWindow):
         menu.addAction(tr("이름 복사"), lambda *_: self._copy_text(
             "\n".join(os.path.basename(p.rstrip("/")) for p in paths)))
         menu.exec(view.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def _copy_text(self, text: str):
         QApplication.clipboard().setText(text)
@@ -2255,7 +2260,7 @@ class MainWindow(QMainWindow):
         if kind == "ref":
             r = payload
             if r.kind in ("local", "remote"):
-                menu.addAction(tr("체크아웃"), lambda: self._tree_double_clicked(item))
+                menu.addAction(tr("체크아웃"), lambda: self._checkout_branch(r.name, r.kind))
                 menu.addAction(tr("현재 브랜치에 머지…"), lambda: self._merge_ref(r.name, tr(f"'{r.name}' 브랜치")))
                 menu.addAction(tr("현재 브랜치를 여기로 리베이스"),
                                lambda: self._rebase_onto(r.name))
@@ -2280,6 +2285,7 @@ class MainWindow(QMainWindow):
             menu.addAction(tr("워크트리 제거…"), self._remove_worktree)
         if not menu.isEmpty():
             menu.exec(self.tree.viewport().mapToGlobal(pos))
+            menu.deleteLater()
 
     def _rename_branch(self, old):
         new, ok = QInputDialog.getText(self, tr("브랜치 이름 변경"), tr("새 이름:"), text=old)
@@ -2658,7 +2664,7 @@ class MainWindow(QMainWindow):
         if n == 0:
             return
         rows = self._selected_rows(self.log_view)
-        start = -1 if from_top or not rows else rows[0]
+        start = rows[0] if rows and not from_top else (-1 if direction > 0 else 0)    # 고른 행이 없으면 맨 위 또는 맨 아래부터
         for i in range(1, n + 1):
             row = (start + direction * i) % n
             c = self.log_model.commit_at(row)
@@ -2751,6 +2757,7 @@ class MainWindow(QMainWindow):
                 label = tr(f"{n} (로컬)…") if k == "local" else tr(f"{n} (원격)…")
                 sub.addAction(label, lambda n=n, k=k: self._delete_branch(n, k))
         menu.exec(self.log_view.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def _enable_head_actions(self, c: Commit):
         """HEAD 커밋 전용 동작은 고른 커밋에 맞춰 켜고 끈다(단축키는 메뉴를 열지 않고도 눌린다)."""

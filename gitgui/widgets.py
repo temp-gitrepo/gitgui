@@ -389,7 +389,8 @@ class _DiffPane(QPlainTextEdit):
             top = bottom
 
     def _show_hunk_menu(self, pos):
-        if not self._hunks or not self.on_hunk_action:
+        # 파일이 없으면 커밋·브랜치 비교·충돌 화면이다. 거기서 적용하면 작업 폴더의 엉뚱한 파일이 바뀐다
+        if not self._hunks or not self.on_hunk_action or self._ctx_path is None:
             return
         row = self.cursorForPosition(pos).blockNumber()
         hunk = next((h for h in self._hunks if h[0] <= row <= h[1]), None)
@@ -435,6 +436,7 @@ class _DiffPane(QPlainTextEdit):
                 menu.addAction(tr(f"선택한 줄만 되돌리기 ({n}줄)"),
                                lambda: self.on_hunk_action("discard", self._ctx_path, lines_patch(True)))
         menu.exec(self.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -716,10 +718,9 @@ class SideBySideDiffView(QWidget):
                 cur_hunk_raw = [line]
                 left.append(line); lfmt.append(fmt_hunk); lnum.append(None)
                 right.append(line); rfmt.append(fmt_hunk); rnum.append(None)
-            elif line.startswith("-"):
-                dels_idx.append(len(cur_hunk_raw) if cur_hunk_start is not None else None)
-                if cur_hunk_start is not None:
-                    cur_hunk_raw.append(line)
+            elif line.startswith("-") and cur_hunk_start is not None:     # 헝크 밖의 "---" 는 커밋 설명과 목록 사이의 구분선
+                dels_idx.append(len(cur_hunk_raw))
+                cur_hunk_raw.append(line)
                 dels.append(line)
             elif line.startswith("+"):
                 adds_idx.append(len(cur_hunk_raw) if cur_hunk_start is not None else None)
@@ -920,7 +921,9 @@ class CheckoutDialog(QDialog):
         self.setMinimumWidth(380)
         self._branches = branches
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(tr(f"커밋 {short_hash}  {subject}")))
+        title = QLabel(tr(f"커밋 {short_hash}  {subject}"))
+        title.setTextFormat(Qt.PlainText)       # 제목에 <b> 같은 글자가 있어도 그대로 보인다
+        lay.addWidget(title)
 
         self.existing_rb = QRadioButton(tr("기존 브랜치로 이동"))
         self.branch_combo = QComboBox()

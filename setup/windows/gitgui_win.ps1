@@ -60,6 +60,7 @@ function Find-SystemPythons {
     $found = @{}
     $cands = @()
     $py = Get-Command py.exe -ErrorAction SilentlyContinue
+    $ErrorActionPreference = "Continue"      # Stop 이면 경고 한 줄(표준 오류)만 나와도 멈춘다
     if ($py) { foreach ($l in (& py -0p 2>$null)) { if ($l -match "([A-Za-z]:\\.*python\.exe)") { $cands += $Matches[1] } } }
     foreach ($n in (Get-Command python.exe -All -ErrorAction SilentlyContinue)) { $cands += $n.Source }
     foreach ($e in $cands) {
@@ -333,6 +334,7 @@ function Show-Info {
     $c = Load-Cfg
     if (-not $c) { Say "설정 없음(아직 설치 전)." Yellow; return }
     Say "종류: $($c.kind)`n파이썬: $($c.python)`n버전: $(Py-Version $c.python)`n실행 중: $(@(Get-AppProcs).Count) 개"
+    $ErrorActionPreference = "Continue"      # Stop 이면 pip 의 경고 한 줄에도 멈춘다
     if (Test-Path $c.python) { & $c.python -m pip list 2>$null | Select-String "PySide6|pip " }
     $g = Get-Command git.exe -ErrorAction SilentlyContinue
     Say ("git: " + $(if ($g) { & git --version } else { "없음 — GitGui 는 git 이 PATH 에 있어야 합니다." }))
