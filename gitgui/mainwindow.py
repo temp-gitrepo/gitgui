@@ -579,7 +579,8 @@ class MainWindow(QMainWindow):
             "pop": (tr("스태시 꺼내기"), tr(f"이 스태시를 적용하고 목록에서 지울까요?\n{ref}  {msg}")),
             "drop": (tr("스태시 삭제"), tr(f"이 스태시를 삭제할까요? 되돌리기 어렵습니다.\n{ref}  {msg}")),
         }[action]
-        if QMessageBox.question(self, title, question) != QMessageBox.Yes:
+        default = QMessageBox.No if action == "drop" else QMessageBox.Yes
+        if QMessageBox.question(self, title, question, QMessageBox.Yes | QMessageBox.No, default) != QMessageBox.Yes:
             return
         if self.client.stash_ids().get(ref) != self._shown_stashes.get(ref):
             QMessageBox.warning(self, title, tr("스태시 목록이 그사이 바뀌었습니다. 새 목록에서 다시 고르세요."))
@@ -710,7 +711,9 @@ class MainWindow(QMainWindow):
     def _add_worktree(self):
         if not self.client:
             return
-        st = self.client.status()
+        st = self._read(self.client.status)
+        if st is None:
+            return
         base = os.path.dirname(self.client.workdir)
         default = os.path.join(base, os.path.basename(self.client.workdir) + "-wt")
         dlg = WorktreeAddDialog(self, default, st.branch if st.branch != "(detached)" else "")
@@ -1584,10 +1587,17 @@ class MainWindow(QMainWindow):
         more = len(paths) - 20
         return "\n".join(paths[:20]) + ("\n" + tr(f"… 외 {more}개") if more > 0 else "")
 
-    def _loss_note(self, paths) -> str:
-        """확인 창에 덧붙일 말: 새 파일은 영구 삭제되고, 폴더 안의 무시 파일도 함께 지워진다."""
-        new, ignored = self.client.files_to_delete(paths)
-        repos = self.client.nested_repos(new)
+    def _loss_note(self, paths):
+        """(확인 창에 덧붙일 말, 영구히 지워질 새 파일). 알아내지 못하면 None — 모른 채 지우지 않는다."""
+        client = self.client
+
+        def read():      # 큰 폴더(node_modules 등)는 훑는 데 오래 걸린다
+            new, ignored = client.files_to_delete(paths)
+            return new, ignored, client.nested_repos(new)
+        found = self._read(read, tr("지울 파일 확인 중"))
+        if found is None:
+            return None
+        new, ignored, repos = found
         text = ""
         if repos:
             text += "\n\n" + tr("안에 다른 Git 저장소가 있습니다. 그 저장소의 커밋 이력까지 사라집니다:") + "\n" + self._names(repos)
@@ -1595,7 +1605,7 @@ class MainWindow(QMainWindow):
             text += "\n\n" + tr("새 파일은 영구 삭제되어 되살릴 수 없습니다:") + "\n" + self._names(new)
         if ignored:
             text += "\n\n" + tr(".gitignore 로 무시하던 파일도 함께 지워집니다:") + "\n" + self._names(ignored)
-        return text
+        return text, new
 
     def _really_delete(self, names) -> bool:
         """파일이 디스크에서 지워지기 직전에 한 번 더 묻는다. 기본 버튼은 "아니오"."""
@@ -1606,14 +1616,15 @@ class MainWindow(QMainWindow):
 
     def discard_selected(self):
         paths = self.unstaged_model.paths(self._selected_rows(self.unstaged_view))
-        if not paths:
+        loss = self._loss_note(paths) if self.client and paths else None
+        if loss is None:
             return
+        note, new = loss
         if QMessageBox.question(self, tr("되돌리기"),
                                 tr("선택한 파일의 변경을 버립니다. 계속할까요?\n\n") + self._names(paths)
-                                + self._loss_note(paths), QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+                                + note, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                                 ) != QMessageBox.Yes:
             return
-        new = self.client.files_to_delete(paths)[0]
         if new and not self._really_delete(new):
             return
         self._do(lambda: self.client.discard(paths))
@@ -1714,7 +1725,8 @@ class MainWindow(QMainWindow):
             return
         if action == "discard" and QMessageBox.question(
                 self, tr("헝크 되돌리기"),
-                tr(f"'{path}'의 선택한 헝크 변경을 버립니다. 계속할까요?")) != QMessageBox.Yes:
+                tr(f"'{path}'의 선택한 헝크 변경을 버립니다. 계속할까요?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         client = self.client
         flags = {"stage": {"cached": True}, "unstage": {"cached": True, "reverse": True},
@@ -1795,11 +1807,12 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(full) if os.path.exists(full) else self.client.workdir))
 
     def _delete_files(self, paths):
-        if not paths:
+        loss = self._loss_note(paths) if paths else None
+        if loss is None:
             return
         if QMessageBox.question(self, tr("삭제"),
                                 tr("선택한 파일을 디스크에서 지웁니다. 되돌릴 수 없습니다. 계속할까요?\n\n") +
-                                self._names(paths) + self._loss_note(paths), QMessageBox.Yes | QMessageBox.No,
+                                self._names(paths) + loss[0], QMessageBox.Yes | QMessageBox.No,
                                 QMessageBox.No) != QMessageBox.Yes:
             return
         if not self._really_delete(paths):
@@ -1885,6 +1898,14 @@ class MainWindow(QMainWindow):
         self._show_notice()
         return ok
 
+    def _read(self, fn, label: str = tr("저장소 읽는 중")):
+        """화면을 멈추지 않고 git 정보를 읽는다. 실패하면 알리고 None."""
+        ok, res = run_blocking(self, fn, label)
+        if not ok:
+            QMessageBox.critical(self, tr("git 오류"), res)
+            return None
+        return res
+
     def _show_notice(self):
         if self.client and self.client.notice:
             notice, self.client.notice = self.client.notice, ""
@@ -1968,12 +1989,15 @@ class MainWindow(QMainWindow):
     def do_push(self):
         if not self.client:
             return
-        st = self.client.status()
-        if not st.upstream or self.client.push_target() is None:
+        client = self.client
+        info = self._read(lambda: (client.status(), client.push_target(), client.default_remote()))
+        if info is None:
+            return
+        st, target, remote = info
+        if not st.upstream or target is None:
             if st.branch == "(detached)":
                 QMessageBox.information(self, "Push", tr("분리된 HEAD 는 Push 할 수 없습니다. 브랜치를 만든 뒤 Push 하세요."))
                 return
-            remote = self.client.default_remote()
             why = tr(f"업스트림({st.upstream})과 브랜치 이름이 다릅니다.") if st.upstream else tr("업스트림이 없습니다.")
             name, ok = QInputDialog.getText(self, "Push", why + " " + tr("푸시할 원격 브랜치 이름:"),
                                             text=st.branch)
@@ -1994,19 +2018,21 @@ class MainWindow(QMainWindow):
         """Sync = Pull 후 Push 를 한 번에(백그라운드 한 작업으로)."""
         if not self.client:
             return
-        st = self.client.status()
+        client = self.client      # Pull 과 Push 가 같은 저장소에서 돌게
+        info = self._read(lambda: (client.status(), client.push_target()))
+        if info is None:
+            return
+        st, target = info
         if not st.upstream:
             QMessageBox.information(self, "Sync", tr("업스트림이 없어 Sync 할 수 없습니다. 먼저 Push 로 업스트림을 정하세요."))
             return
-        if self.client.push_target() is None:     # Pull 만 되고 Push 에서 멈추지 않게 먼저 알린다
+        if target is None:     # Pull 만 되고 Push 에서 멈추지 않게 먼저 알린다
             QMessageBox.information(self, "Sync", tr("올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요."))
             return
         if QMessageBox.question(self, "Sync", tr(f"Pull 후 Push 합니다. 계속할까요?\n({st.branch} ↔ {st.upstream})")) != QMessageBox.Yes:
             return
 
         mode = self._pull_mode()     # 설정은 화면 스레드에서 읽는다
-
-        client = self.client      # Pull 과 Push 가 같은 저장소에서 돌게
 
         def run(on_progress=None):
             out = client.pull(mode, on_progress=on_progress)
@@ -2016,8 +2042,12 @@ class MainWindow(QMainWindow):
     def do_force_push(self):
         if not self.client:
             return
-        st = self.client.status()
-        if self.client.push_target() is None:
+        client = self.client
+        info = self._read(lambda: (client.status(), client.push_target()))
+        if info is None:
+            return
+        st, target = info
+        if target is None:
             QMessageBox.information(self, tr("강제 Push"), tr("올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요."))
             return
         if QMessageBox.warning(
@@ -2092,7 +2122,7 @@ class MainWindow(QMainWindow):
         if kind == "local":
             self._do(lambda: self.client.checkout(name))
         elif kind == "remote":
-            if any(r.kind == "local" and r.name == local for r in self.client.refs()):
+            if any(r.kind == "local" and r.name == local for r in self._read(self.client.refs) or []):
                 self._do(lambda: self.client.checkout(local))
             else:
                 self._do(lambda: self.client.checkout_new(local, name))
@@ -2184,7 +2214,7 @@ class MainWindow(QMainWindow):
         if kind == "remote":
             self._delete_remote_ref(name)
             return
-        refs = self.client.refs()
+        refs = self._read(self.client.refs) or []
         me = next((r for r in refs if r.kind == "local" and r.name == name), None)
         if me is None:
             return
@@ -2263,13 +2293,13 @@ class MainWindow(QMainWindow):
         return choice if ok else None
 
     def _ref_names(self, *kinds):
-        return [r.name for r in self.client.refs()
+        return [r.name for r in self._read(self.client.refs) or []
                 if r.kind in kinds and not r.name.endswith("/HEAD")]
 
     def _checkout_pick(self):
         if not self.client:
             return
-        refs = [(r.name, r.kind) for r in self.client.refs()
+        refs = [(r.name, r.kind) for r in self._read(self.client.refs) or []
                 if r.kind in ("local", "remote") and not r.name.endswith("/HEAD")]
         name = self._pick(tr("체크아웃"), tr("브랜치:"), [n for n, _ in refs])
         if name:
@@ -2295,7 +2325,10 @@ class MainWindow(QMainWindow):
 
     def _branch_for_upstream(self) -> str:
         """업스트림을 걸 수 있는 현재 브랜치. 분리된 HEAD 면 알리고 빈 문자열."""
-        branch = self.client.status().branch
+        st = self._read(self.client.status)
+        if st is None:
+            return ""
+        branch = st.branch
         if branch == "(detached)":
             QMessageBox.information(self, tr("업스트림"), tr("분리된 HEAD 에는 업스트림을 걸 수 없습니다. 브랜치를 먼저 체크아웃하세요."))
             return ""
@@ -2355,7 +2388,7 @@ class MainWindow(QMainWindow):
         paths = self._selected_worktree_paths() if self.client else []
         if not paths:
             return
-        tracked = set(self.client.tracked_files())
+        tracked = set(self._read(self.client.tracked_files) or [])
         paths = [p for p in paths if p in tracked]      # 추적 안 하는 파일을 넘기면 git 이 영어 오류를 낸다
         if not paths:
             QMessageBox.information(self, tr("추적 중지"), tr("고른 파일은 아직 git 이 추적하지 않습니다."))
@@ -2397,7 +2430,7 @@ class MainWindow(QMainWindow):
 
     def _pick_tracked_file(self, title, handler):
         if self.client:
-            path = self._pick(title, tr("파일:"), self.client.tracked_files())
+            path = self._pick(title, tr("파일:"), self._read(self.client.tracked_files) or [])
             if path:
                 handler(path)
 

@@ -434,7 +434,14 @@ class _DiffConnector(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         w = self.width()
         h = self.height()
+        # 좌우는 줄이 나란하므로 보이는 줄 범위에 걸친 묶음만 그린다(묶음이 많으면 스크롤이 멈춘다)
+        first = min(p.firstVisibleBlock().blockNumber() for p in (self._left, self._right))
+        last = first + h // max(1, self._left.fontMetrics().height()) + 2
         for start, ndels, nadds in self._groups:
+            if start > last:
+                break
+            if start + max(ndels, nadds) < first:
+                continue
             # 한쪽이 0줄이면(순수 삭제/추가) 그쪽은 묶음 위치의 한 점으로 모아
             # 쐐기 모양이 되게 한다 — "여기 있던 줄이 없어졌다/새로 생겼다".
             lt = self._row_y(self._left, start, bottom=False)
@@ -1287,6 +1294,15 @@ class InteractiveRebaseDialog(QDialog):
         self._commits[row], self._commits[target] = self._commits[target], self._commits[row]
         self.table.selectRow(target)
 
+    def accept(self):
+        # 첫 커밋은 합칠 앞 커밋이 없다. git 에 넘기면 리베이스 도중에 멈춘 상태로 남는다.
+        actions = [self.table.cellWidget(r, 0).currentText() for r in range(self.table.rowCount())]
+        if next((a for a in actions if a != "drop"), "") == "squash":
+            QMessageBox.warning(self, tr("인터랙티브 리베이스"),
+                                tr("맨 위 커밋은 합칠 앞 커밋이 없어 squash 할 수 없습니다. pick 으로 바꾸세요."))
+            return
+        super().accept()
+
     def build_todo(self) -> str:
         code = {"pick": "p", "edit": "e", "squash": "s"}
         lines = []
@@ -1504,10 +1520,10 @@ class RemoteManagerDialog(QDialog):
         return self.table.item(row, 0).text() if row >= 0 else None
 
     def _run(self, fn):
-        try:
-            fn()
-        except GitError as e:
-            QMessageBox.critical(self, tr("git 오류"), str(e))
+        from .workers import run_blocking
+        ok, err = run_blocking(self, fn, tr("원격 관리"))    # 브랜치가 많으면 이름 변경·삭제가 오래 걸린다
+        if not ok:
+            QMessageBox.critical(self, tr("git 오류"), err)
         self._reload()
 
     def _add(self):

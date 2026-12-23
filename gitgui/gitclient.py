@@ -77,7 +77,10 @@ class FileChange:
 def _git_env() -> dict:
     """git 을 부를 때의 환경. 화면 앱에는 편집기를 띄울 터미널이 없으므로 git 이 편집기를 열면 그대로 통과시킨다
     (없으면 cherry-pick·rebase 계속, squash 가 실패하거나 멈춘다)."""
-    return dict(os.environ, GIT_EDITOR="true")
+    env = dict(os.environ, GIT_EDITOR="true")
+    if os.name == "nt":     # 콘솔 창이 숨어 있어 아이디·암호를 물으면 끝없이 기다린다(로그인 창을 띄우는 도우미는 그대로 동작)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def decode_text(data: bytes) -> tuple:
@@ -376,6 +379,8 @@ class GitClient:
         if proc.returncode != 0 and self._trust_if_refused(out):
             proc, out = run()
         if check and proc.returncode != 0:
+            if "terminal prompts disabled" in out:
+                out = tr("원격 저장소에 로그인이 필요합니다. 터미널에서 한 번 로그인해 자격 증명을 저장한 뒤 다시 하세요.") + "\n\n" + out
             raise GitError(list(args), proc.returncode, out, "")
         return out
 
@@ -923,17 +928,15 @@ class GitClient:
 
     def commit_files(self, commit_hash: str) -> list:
         """커밋에서 변경된 파일 목록(우측 파일 패널용). FileChange 를 재사용한다."""
-        out = self._run("show", "-m", "--first-parent", "--name-status", "--format=", commit_hash, check=False)
+        out = self._run("show", "-m", "--first-parent", "--name-status", "-z", "--format=", commit_hash, check=False)
         files = []
-        for line in out.splitlines():
-            line = line.strip()
-            if not line:
+        tokens = iter(out.split("\0"))     # -z: 따옴표·탭이 든 이름도 바뀌지 않고 온다
+        for status in tokens:
+            code = status.strip()[:1]
+            if not code:
                 continue
-            parts = line.split("\t")
-            code = parts[0][0]
-            orig = parts[1] if code in ("R", "C") and len(parts) > 2 else None
-            path = parts[-1]
-            files.append(FileChange(path, code, code, orig))
+            orig = next(tokens, None) if code in ("R", "C") else None
+            files.append(FileChange(next(tokens, ""), code, code, orig))
         return files
 
     def commit_file_diff(self, commit_hash: str, path: str) -> str:
