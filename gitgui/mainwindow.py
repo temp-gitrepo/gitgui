@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
 from . import __version__, i18n, splash
 from .i18n import tr
 from . import theme
-from .gitclient import (Cancelled, Commit, GitClient, GitError,
+from .gitclient import (Cancelled, Commit, GitClient, GitError, ignore_pattern,
                         read_text_file, save_text_file)
 from .models import FileChangeModel, LogModel, mark_branch, fmt_when
 from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictResolveDialog,
@@ -809,9 +809,7 @@ class MainWindow(QMainWindow):
         if not self.client and scope == "local":
             return
         path = (self.client or GitClient(os.getcwd())).config_path(scope)
-        dlg = GitignoreDialog(self, read_text_file(path), tr(f"Git 설정 편집 — {path}"))
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._save_file(path, dlg.text())
+        self._edit_file(path, tr(f"Git 설정 편집 — {path}"))
 
     def open_repo(self, path: str, silent=False, reorder: bool = True, remember: bool = True):
         if not os.path.isdir(path):
@@ -1066,7 +1064,9 @@ class MainWindow(QMainWindow):
         if group_name is not None:
             def rename():
                 new, ok = QInputDialog.getText(self, tr("그룹 이름 변경"), tr("새 이름:"), text=group_name)
-                if ok and new.strip() and new.strip() not in groups:
+                if ok and new.strip() != group_name and new.strip() in groups:
+                    QMessageBox.information(self, tr("그룹 이름 변경"), tr(f"이미 있는 그룹입니다: {new.strip()}"))
+                elif ok and new.strip() and new.strip() != group_name:
                     self._save_repo_groups({(new.strip() if k == group_name else k): v
                                             for k, v in groups.items()})
             menu.addAction(tr("그룹 생성…"), self._add_repo_group)
@@ -1780,7 +1780,7 @@ class MainWindow(QMainWindow):
         menu.addAction(tr("파일 열기"), lambda *_: self._open_files(paths))
         menu.addAction(tr("폴더에서 보기"), lambda *_: self._reveal_file(paths[0]))
         menu.addAction(tr("경로 복사"), lambda *_: self._copy_text(
-            "\n".join(os.path.join(self.client.workdir, p) for p in paths)))
+            "\n".join(os.path.normpath(os.path.join(self.client.workdir, p)) for p in paths)))
         menu.addAction(tr("상대 경로 복사"), lambda *_: self._copy_text("\n".join(paths)))
         menu.addAction(tr("이름 복사"), lambda *_: self._copy_text(
             "\n".join(os.path.basename(p.rstrip("/")) for p in paths)))
@@ -1832,11 +1832,11 @@ class MainWindow(QMainWindow):
         p0 = paths[0].rstrip("/")
         ext = os.path.splitext(p0)[1]
         folder = os.path.dirname(p0)
-        choices = [(tr(f"이 파일 무시: {p0}"), ["/" + q.rstrip("/") + ("/" if q.endswith("/") else "") for q in paths])]
+        choices = [(tr(f"이 파일 무시: {p0}"), ["/" + ignore_pattern(q.rstrip("/")) + ("/" if q.endswith("/") else "") for q in paths])]
         if ext:
-            choices.append((tr(f"확장자 무시: *{ext}"), ["*" + ext]))
+            choices.append((tr(f"확장자 무시: *{ext}"), ["*" + ignore_pattern(ext)]))
         if folder:
-            choices.append((tr(f"폴더 무시: {folder}/"), ["/" + folder + "/"]))
+            choices.append((tr(f"폴더 무시: {folder}/"), ["/" + ignore_pattern(folder) + "/"]))
         for label, pats in choices:
             menu.addAction(label, lambda *_, pats=pats: self._ignore(pats))
 
@@ -2139,16 +2139,25 @@ class MainWindow(QMainWindow):
     def _edit_gitignore(self):
         if not self.client:
             return
-        path = os.path.join(self.client.workdir, ".gitignore")
-        dlg = GitignoreDialog(self, read_text_file(path))
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._save_file(path, dlg.text())
+        self._edit_file(os.path.join(self.client.workdir, ".gitignore"), tr(".gitignore 편집"))
 
-    def _save_file(self, path: str, content: str):
+    def _edit_file(self, path: str, title: str):
+        """글 파일 하나를 고친다. 저장에 실패하면 고친 글 그대로 창을 다시 연다(입력한 내용이 사라지지 않게)."""
         try:
-            save_text_file(path, content)
-        except (GitError, OSError) as e:
+            text = read_text_file(path)
+        except OSError as e:
             QMessageBox.critical(self, tr("오류"), str(e))
+            return
+        while True:
+            dlg = GitignoreDialog(self, text, title)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            text = dlg.text()
+            try:
+                save_text_file(path, text)
+                break
+            except (GitError, OSError) as e:
+                QMessageBox.critical(self, tr("오류"), str(e))
         self.refresh()
 
     # ------------------------------------------------------------- stash
@@ -2451,7 +2460,7 @@ class MainWindow(QMainWindow):
             return
         paths = self._selected_worktree_paths()
         text, ok = QInputDialog.getMultiLineText(self, tr(".gitignore에 추가"),
-                                                 tr("추가할 패턴(한 줄에 하나):"), "\n".join(paths))
+                                                 tr("추가할 패턴(한 줄에 하나):"), "\n".join(map(ignore_pattern, paths)))
         if ok and text.strip():
             self._ignore([line.strip() for line in text.splitlines() if line.strip()])
 

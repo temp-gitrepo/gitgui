@@ -31,6 +31,12 @@ _NO_WINDOW = 0
 if os.name == "nt":
     _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
+# 사용자의 git 설정이 출력을 바꾸면 화면이 잘못 읽는다(색 문자, a/ b/ 없는 경로, 서명 확인 글). 늘 같은 모양으로 받는다.
+_GIT = ["git"]
+for _opt in ("core.quotepath=false", "color.ui=false", "color.diff=false", "log.showSignature=false"):
+    _GIT += ["-c", _opt]
+_DIFF_OPTS = ["--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+
 _UNIT = "\x1f"   # 필드 구분자
 _REC = "\x1e"    # 레코드 구분자
 
@@ -185,6 +191,13 @@ def save_text_file(path: str, content: str, encoding: str = None):
         f.write(data)
 
 
+def ignore_pattern(path: str) -> str:
+    """파일 이름을 그 이름 하나만 가리키는 .gitignore 패턴으로. 그대로 쓰면 a[1].txt 는 a1.txt 를 뜻한다."""
+    path = re.sub(r"([\\*?\[])", r"\\\1", path)
+    path = re.sub(r" (?=$)", "[ ]", path)        # 끝의 공백은 git 이 버린다
+    return "\\" + path if path[:1] in ("#", "!") else path
+
+
 def _remove_readonly(func, path, exc_info):
     """윈도우는 읽기 전용 파일(.git/objects 등)을 못 지워 폴더가 반만 지워진다. 읽기 전용을 풀고 다시 지운다."""
     os.chmod(path, stat.S_IWRITE)
@@ -300,7 +313,7 @@ class GitClient:
 
     # ------------------------------------------------------------------ core
     def _run(self, *args, check=True, stdin_text=None) -> str:
-        cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
+        cmd = [*_GIT, *args]
         GitClient.last_command = "git " + " ".join(args)[:100]
 
         def run():
@@ -331,7 +344,7 @@ class GitClient:
 
     def _diff_text(self, *args, encoding: str = None) -> str:
         """diff 를 바이트로 받아, 본문은 파일의 인코딩으로 읽는다(줄 끝 \r 도 남겨야 패치가 적용된다)."""
-        cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
+        cmd = [*_GIT, *args]
         data = subprocess.run(cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               creationflags=_NO_WINDOW, env=_git_env()).stdout
         head, mark, body = data.partition(b"\n@@")
@@ -352,7 +365,7 @@ class GitClient:
 
     def _mixed_text(self, *args, check=False) -> str:
         """커밋 diff·blame 처럼 여러 파일 내용이 섞인 출력은 줄마다 인코딩을 알아내 읽는다(cp949 파일이 섞여도 안 깨지게)."""
-        cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
+        cmd = [*_GIT, *args]
         GitClient.last_command = "git " + " ".join(args)[:100]
         proc = subprocess.run(cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               creationflags=_NO_WINDOW, env=_git_env())
@@ -430,7 +443,7 @@ class GitClient:
         이 전부 universal newline 으로 '\\n' 하나로 정규화되므로 그냥 줄 단위로
         순회하면 된다. stderr 를 stdout 에 합쳐서 한 스트림만 읽는다.
         """
-        cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
+        cmd = [*_GIT, *args]
         GitClient.last_command = "git " + " ".join(args)[:100]
 
         env = self._network_env()
@@ -637,9 +650,12 @@ class GitClient:
 
     def config_path(self, scope: str) -> str:
         """설정 파일 경로: local=.git/config, global=~/.gitconfig."""
-        if scope == "local":
-            return os.path.join(self._git_dir(), "config")
-        return os.path.join(os.path.expanduser("~"), ".gitconfig")
+        if scope == "local":     # 추가 워크트리는 설정을 메인 저장소와 같이 쓴다. 워크트리의 git 폴더에는 config 가 없다
+            return os.path.join(self.workdir, self._run("rev-parse", "--git-common-dir", check=False).strip(), "config")
+        # HOME 이 사용자 폴더와 다르거나 ~/.config/git/config 를 쓰는 PC 가 있어 git 에게 묻는다. 아직 없으면 만들 자리
+        first = self._run("config", "--global", "--show-origin", "--list", "-z", check=False).split("\0")[0]
+        return os.path.normpath(first[5:]) if first.startswith("file:") else \
+            os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".gitconfig")
 
     # ------------------------------------------------------------- submodule
     def submodules(self) -> list:
@@ -875,10 +891,13 @@ class GitClient:
 
     def diff(self, path: str, staged: bool, conflicted: bool = False) -> str:
         enc = self.encoding_override.get(path)
+        # 앞뒤 줄이 3줄보다 적으면(diff.context=0 설정) 헝크를 적용할 수 없다
+        around = self._run("config", "--get", "diff.context", check=False).strip()
+        around = f"-U{max(3, int(around)) if around.isdigit() else 3}"
         if conflicted:
-            return self._diff_text("--literal-pathspecs", "diff", "--", path)
+            return self._diff_text("--literal-pathspecs", "diff", *_DIFF_OPTS, "--", path)
         if staged:
-            return self._diff_text("--literal-pathspecs", "diff", "--cached", "--", path, encoding=enc)
+            return self._diff_text("--literal-pathspecs", "diff", "--cached", around, *_DIFF_OPTS, "--", path, encoding=enc)
         # untracked 파일은 diff 가 비어서 나오므로 내용 자체를 보여준다
         fc_new = self._on_paths(["status", "--porcelain"], [path], check=False)
         if fc_new.startswith("??"):
@@ -904,16 +923,14 @@ class GitClient:
             except OSError as e:
                 return tr(f"(파일을 읽을 수 없음: {e})")
             return "".join(f"+{ln}\n" for ln in (body[:-1] if body.endswith("\n") else body).split("\n") if body)
-        return self._diff_text("--literal-pathspecs", "diff", "--", path, encoding=enc)
+        return self._diff_text("--literal-pathspecs", "diff", around, *_DIFF_OPTS, "--", path, encoding=enc)
 
     def conflict_versions(self, path: str, encoding: str = None) -> dict:
         """충돌 파일의 base(:1)/ours(:2)/theirs(:3) 버전. 추가/삭제 충돌이라 해당 스테이지가
         없으면 빈 문자열(3-way 충돌 해결 에디터용)."""
         out = {}
         for key, stage in (("base", "1"), ("ours", "2"), ("theirs", "3")):
-            proc = subprocess.run(["git", "show", f":{stage}:{path}"], cwd=self.workdir, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
-            data = proc.stdout if proc.returncode == 0 else b""
+            data = self._blob(f":{stage}:{path}")
             enc = encoding or (guess_encodings(data) or ["utf-8"])[0]
             out[key] = data.decode(enc, "replace").replace("\r\n", "\n")
         return out
@@ -1023,7 +1040,7 @@ class GitClient:
         self.stage([path])
 
     def commit_diff(self, commit_hash: str) -> str:
-        return self._mixed_text("show", "-m", "--first-parent", "--stat", "--patch", "--format=fuller", commit_hash)
+        return self._mixed_text("show", *_DIFF_OPTS, "-m", "--first-parent", "--stat", "--patch", "--format=fuller", commit_hash)
 
     def head_hash(self) -> str:
         return self._run("rev-parse", "-q", "--verify", "HEAD", check=False).strip()
@@ -1044,13 +1061,14 @@ class GitClient:
     def commit_file_diff(self, commit_hash: str, path: str) -> str:
         enc = self.encoding_override.get(path)
         if enc:
-            proc = subprocess.run(["git", "-c", "core.quotepath=false", "-c", "color.ui=false", "--literal-pathspecs",
-                                   "show", "-m", "--first-parent", "--format=", commit_hash, "--", path],
+            proc = subprocess.run([*_GIT, "--literal-pathspecs",
+                                   "show", *_DIFF_OPTS, "-m", "--first-parent", "--format=", commit_hash, "--", path],
                                   cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   creationflags=_NO_WINDOW, env=_git_env())
             head, mark, body = proc.stdout.partition(b"\n@@")
             return head.decode("utf-8", "replace") + (mark + body).decode(enc, "replace").replace("\r\n", "\n")
-        return self._mixed_text("--literal-pathspecs", "show", "-m", "--first-parent", "--format=", commit_hash, "--", path)
+        return self._mixed_text("--literal-pathspecs", "show", *_DIFF_OPTS, "-m", "--first-parent", "--format=",
+                                commit_hash, "--", path)
 
     def apply_patch(self, patch_text: str, cached: bool = False, reverse: bool = False):
         """단일 헝크 패치 적용(헝크 단위 스테이지/언스테이지/되돌리기).
@@ -1066,7 +1084,7 @@ class GitClient:
         args.append("-")
         if self._diff_lossy:
             raise GitError(args, 1, "", tr("인코딩이 섞였거나 손실이 있어 헝크 단위로 적용할 수 없습니다. 파일 단위로 처리하세요."))
-        cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
+        cmd = [*_GIT, *args]
         head, mark, body = patch_text.partition("\n@@")    # 머리글은 utf-8, 본문은 파일의 인코딩
         data = head.encode("utf-8") + (mark + body).encode(self._diff_encoding)
         proc = subprocess.run(
@@ -1178,7 +1196,7 @@ class GitClient:
 
     def diff_refs(self, a: str, b: str) -> str:
         """두 ref/커밋 사이 전체 diff(a 기준으로 b 에서 바뀐 것)."""
-        return self._mixed_text("diff", a, b, "--", check=True)
+        return self._mixed_text("diff", *_DIFF_OPTS, a, b, "--", check=True)
 
     def gc(self) -> str:
         return self._run("gc")
@@ -1356,7 +1374,7 @@ class GitClient:
         다음 커밋은 부모 1개짜리 일반 커밋, 브랜치 이력은 이어지지 않음)."""
         ref = self._branch_first(ref)
         if squash:
-            return self._run("merge", "--squash", ref)
+            return self._run("merge", "--ff", "--squash", ref)     # --ff: merge.ff=no 설정이면 git 이 스쿼시를 거부한다
         args = ["merge", ref]
         if no_ff:
             args.insert(1, "--no-ff")
@@ -1394,7 +1412,8 @@ class GitClient:
                 f.write(todo_text)
             env = _git_env()
             env["GIT_SEQUENCE_EDITOR"] = "cp " + shlex.quote(todo_path.replace("\\", "/"))
-            cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false",
+            # missingCommitsCheck: 사용자가 창에서 drop 을 골랐으므로 git 이 다시 따지지 않게 한다
+            cmd = [*_GIT, "-c", "rebase.missingCommitsCheck=ignore",
                    "-c", "rebase.autoStash=true", "rebase", "-i", base]
             proc = subprocess.run(
                 cmd, cwd=self.workdir, env=env,
@@ -1656,14 +1675,14 @@ class GitClient:
                 rec["remote"], f"{rec['before']}:{rec['ref']}"]
         try:
             out = self._run_streaming(*args, on_progress=on_progress)
-        except GitError as e:
+        except GitError:
             try:
                 tip = self._remote_tip(rec)
             except GitError:        # 연결이 안 되면 처음 오류를 보여 준다
                 tip = None
             if tip == rec["before"]:      # 앞서 취소가 끝났거나 처음부터 올라가지 않았다
                 out = ""
-            elif "stale info" in str(e):
+            elif tip is not None and tip != rec["after"]:     # git 의 "stale info" 는 번역될 수 있어 원격 위치로 가린다
                 raise GitError(args, 1, "", tr("Push 뒤에 원격 브랜치가 바뀌어 취소하지 않았습니다. 다른 사람이 올린 커밋이 사라질 수 있습니다."))
             else:
                 raise
