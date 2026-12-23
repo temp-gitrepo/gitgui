@@ -1367,7 +1367,7 @@ class MainWindow(QMainWindow):
         self.resolve_btn.setVisible(bool(conflicts))
         self.op_continue_btn.setVisible(bool(op))
         self.op_abort_btn.setVisible(bool(op))
-        self.op_skip_btn.setVisible(op in ("rebase", "cherry-pick", "revert"))
+        self.op_skip_btn.setVisible(op in ("rebase", "cherry-pick", "revert", "am"))
         self.op_banner.setVisible(bool(op or conflicts))
         self.op_bar.setVisible(bool(op or conflicts))
 
@@ -1902,8 +1902,13 @@ class MainWindow(QMainWindow):
         TextDialog(self, tr(f"파일 히스토리 — {path}"), text or tr("(이력 없음)")).exec()
 
     def _amend_toggled(self, on):
-        if on and self.client and not self.commit_msg.toPlainText().strip():
+        if not self.client:
+            return
+        text = self.commit_msg.toPlainText().strip()
+        if on and not text:
             self.commit_msg.setPlainText(self.client.last_commit_message())
+        elif not on and text and text == self.client.last_commit_message().strip():
+            self.commit_msg.clear()     # 자동으로 채운 앞 커밋의 메시지가 새 커밋에 쓰이지 않게
 
     def do_commit(self):
         if not self.client:
@@ -2044,6 +2049,7 @@ class MainWindow(QMainWindow):
             why = tr(f"업스트림({st.upstream})과 브랜치 이름이 다릅니다.") if st.upstream else tr("업스트림이 없습니다.")
             name, ok = QInputDialog.getText(self, "Push", why + " " + tr("푸시할 원격 브랜치 이름:"),
                                             text=st.branch)
+            name = name.strip()
             if not ok or not name:
                 return
             if QMessageBox.question(
@@ -2315,6 +2321,7 @@ class MainWindow(QMainWindow):
 
     def _rename_branch(self, old):
         new, ok = QInputDialog.getText(self, tr("브랜치 이름 변경"), tr("새 이름:"), text=old)
+        new = new.strip()
         if ok and new and new != old:
             self._do(lambda: self.client.rename_branch(old, new))
 
@@ -2392,6 +2399,7 @@ class MainWindow(QMainWindow):
         if not self.client:
             return
         name, ok = QInputDialog.getText(self, tr("새 브랜치"), tr("이름:"))
+        name = name.strip()
         if ok and name:
             self._do(lambda: self.client.checkout_new(name))
 
@@ -2927,11 +2935,13 @@ class MainWindow(QMainWindow):
 
     def _branch_at(self, rev):
         name, ok = QInputDialog.getText(self, tr("새 브랜치"), tr("이름:"))
+        name = name.strip()
         if ok and name:
             self._do(lambda: self.client.checkout_new(name, rev))
 
     def _tag_at(self, rev):
         name, ok = QInputDialog.getText(self, tr("새 태그"), tr("이름:"))
+        name = name.strip()
         if ok and name:
             self._do(lambda: self.client.tag(name, rev))
 

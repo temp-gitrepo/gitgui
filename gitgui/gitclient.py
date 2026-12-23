@@ -320,9 +320,11 @@ class GitClient:
             return subprocess.run(
                 cmd, cwd=self.workdir, input=stdin_text,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding="utf-8", errors="replace",
+                encoding="utf-8", errors=errors,
                 creationflags=_NO_WINDOW, env=_git_env(),
             )
+        # 파일 이름 목록(-z). 리눅스에는 utf-8 이 아닌 이름(cp949 한글)도 있어, 바이트를 잃지 않게 읽어야 다시 git 에 넘길 수 있다
+        errors = "surrogateescape" if os.name != "nt" and "-z" in args else "replace"
         proc = run()
         if proc.returncode != 0 and self._trust_if_refused(proc.stderr):
             proc = run()
@@ -361,7 +363,7 @@ class GitClient:
                 text, self._diff_encoding, self._diff_lossy = raw.decode(encoding, "replace"), encoding, True
         else:
             text, self._diff_encoding = decode_text(raw)
-        return head.decode("utf-8", "replace") + text
+        return head.decode("utf-8", "surrogateescape") + text      # 이름의 바이트를 지켜야 헝크 패치가 적용된다
 
     def _mixed_text(self, *args, check=False) -> str:
         """커밋 diff·blame 처럼 여러 파일 내용이 섞인 출력은 줄마다 인코딩을 알아내 읽는다(cp949 파일이 섞여도 안 깨지게)."""
@@ -1098,7 +1100,7 @@ class GitClient:
             raise GitError(args, 1, "", tr("인코딩이 섞였거나 손실이 있어 헝크 단위로 적용할 수 없습니다. 파일 단위로 처리하세요."))
         cmd = [*_GIT, *args]
         head, mark, body = patch_text.partition("\n@@")    # 머리글은 utf-8, 본문은 파일의 인코딩
-        data = head.encode("utf-8") + (mark + body).encode(self._diff_encoding)
+        data = head.encode("utf-8", "surrogateescape") + (mark + body).encode(self._diff_encoding)
         proc = subprocess.run(
             cmd, cwd=self.workdir, input=data, env=_git_env(),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1281,6 +1283,10 @@ class GitClient:
 
     def commit_paths(self, message: str, paths) -> str:
         """지정한 파일만 커밋한다(스테이지에 올린 다른 파일은 그대로 남김). 추적 안 하는 새 파일·삭제도 포함."""
+        gd = self._git_dir()
+        if any(os.path.exists(os.path.join(gd, n)) for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD")):   # git 이 거부한다. 스테이지를 건드리기 전에 알린다
+            raise GitError(["commit"], 1, "", tr("머지·체리픽·리베이스가 진행 중일 때는 파일을 골라 커밋할 수 없습니다. "
+                                                 "스테이지에 올린 뒤 위의 '계속'이나 '커밋' 버튼을 쓰세요."))
         # 파일 지정 커밋은 나눠 부를 수 없다. 윈도우 명령줄 한계(약 32000자)를 넘으면 git 을 부르기 전에 알린다.
         if os.name == "nt" and sum(len(p) + 3 for p in paths) > 30000:
             raise GitError(["commit"], 1, "", tr("고른 파일이 너무 많습니다. 스테이지에 올린 뒤 커밋 버튼으로 커밋하세요."))
@@ -1494,8 +1500,9 @@ class GitClient:
         return out
 
     def operation_skip(self, op: str) -> str:
+        keep = self._keep_hash_lines()
         try:
-            out = self._run(op, "--skip")
+            out = self._run(*keep, op, "--skip")
         except GitError:
             if self.unmerged():
                 return self._next_conflict()
@@ -1783,6 +1790,8 @@ class GitClient:
             return ""
         if os.path.exists(os.path.join(gd, "MERGE_HEAD")):
             return "merge"
+        if os.path.exists(os.path.join(gd, "rebase-apply", "applying")):      # 터미널에서 git am 으로 패치를 적용하다 멈춤
+            return "am"
         if os.path.exists(os.path.join(gd, "rebase-merge")) or os.path.exists(os.path.join(gd, "rebase-apply")):
             return "rebase"
         if os.path.exists(os.path.join(gd, "CHERRY_PICK_HEAD")):

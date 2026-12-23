@@ -28,6 +28,8 @@ extra_dirs() {
     done
 }
 BINDS="/home /tmp /media /mnt $(extra_dirs)$GITGUI_BINDS"
+# ssh 에이전트(암호를 건 ssh 키)와 화면 인증 파일이 여기 있다
+[ -d "/run/user/$(id -u)" ] && BINDS="$BINDS /run/user/$(id -u)"
 HERE="$(cd "$(dirname "$0")/../.." && pwd -P)"
 PYSIDE_SPEC='PySide6-Essentials>=6.6,<6.8'      # 6.7 까지가 focal 의 Python 3.8 을 지원한다. 앱은 Core/Gui/Widgets 만 쓴다.
 
@@ -72,7 +74,10 @@ mount_all() {
     local a
     for a in "${ARGS[@]}"; do [ -d "$a" ] && { check_bound "$a" || return 1; }; done
     sudo bash -c '
-    ROOT="$1"; shift
+    ROOT="$1"; PW="$2"; GR="$3"; shift 3
+    # ssh 는 사용자 번호가 계정 목록에 없으면 "No user exists for uid" 로 끝난다. 지금 사용자를 안쪽 목록에 넣는다
+    n=$(echo "$PW" | cut -d: -f3); [ -z "$n" ] || cut -d: -f3 "$ROOT/etc/passwd" | grep -qx "$n" || echo "$PW" >> "$ROOT/etc/passwd"
+    n=$(echo "$GR" | cut -d: -f3); [ -z "$n" ] || cut -d: -f3 "$ROOT/etc/group" | grep -qx "$n" || echo "$GR" >> "$ROOT/etc/group"
     for d in proc sys dev dev/pts; do mountpoint -q "$ROOT/$d" || mount --bind "/$d" "$ROOT/$d"; done
     for b in "$@"; do
         [ -d "$b" ] || continue
@@ -80,8 +85,9 @@ mount_all() {
         # rslave: 이것이 없으면 여기서 해제할 때 호스트의 원래 디스크(/mnt/hdd 등)까지 해제된다(16.04 이후)
         mountpoint -q "$ROOT$b" || { mount --rbind "$b" "$ROOT$b" && mount --make-rslave "$ROOT$b"; }
     done
+    cp /etc/hosts "$ROOT/etc/hosts"      # 여기에만 적어 둔 사내 서버 이름도 찾게 한다
     cp /etc/resolv.conf "$ROOT/etc/resolv.conf"
-    ' _ "$ROOT" $BINDS || return 1
+    ' _ "$ROOT" "$(getent passwd "$(id -u)")" "$(getent group "$(id -g)")" $BINDS || return 1
     say "마운트했습니다."
 }
 

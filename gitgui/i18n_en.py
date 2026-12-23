@@ -400,6 +400,7 @@ EN = {
     '자식': 'Children',
     '커밋 해시를 복사했습니다: {}': 'Commit hash copied: {}',
     '전체 복사': 'Copy all',
+    "머지·체리픽·리베이스가 진행 중일 때는 파일을 골라 커밋할 수 없습니다. 스테이지에 올린 뒤 위의 '계속'이나 '커밋' 버튼을 쓰세요.": "You cannot commit selected files while a merge, cherry-pick or rebase is in progress. Stage them, then use the 'Continue' or 'Commit' button.",
     '그래프에 없는 커밋입니다(브랜치 필터 또는 표시 개수 제한)': 'This commit is not in the graph (branch filter or display limit)',
     "'{}' 검색 결과 없음": "No results for '{}'",
     '{} (로컬)…': '{} (local)…',
