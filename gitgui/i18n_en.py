@@ -399,6 +399,7 @@ EN = {
     '부모': 'Parents',
     '자식': 'Children',
     '커밋 해시를 복사했습니다: {}': 'Commit hash copied: {}',
+    '전체 복사': 'Copy all',
     '그래프에 없는 커밋입니다(브랜치 필터 또는 표시 개수 제한)': 'This commit is not in the graph (branch filter or display limit)',
     "'{}' 검색 결과 없음": "No results for '{}'",
     '{} (로컬)…': '{} (local)…',

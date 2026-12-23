@@ -12,7 +12,7 @@ from functools import partial
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap,
                            QPolygonF, QTextBlockFormat, QTextCharFormat, QTextCursor)
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFrame,
                                QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -33,6 +33,11 @@ _FILE_STATUS_STYLE = {
     "R": (theme.ICON["purple"], "R"), "C": (theme.ICON["purple"], "C"), "T": (theme.ICON["blue"], "T"),
     "?": (theme.ICON["gray"], "?"), "!": (theme.ICON["gray"], "!"), "U": (theme.ICON["red"], "!"),
 }
+
+
+def amp(text: str) -> str:
+    """메뉴·버튼 글의 & 는 단축 글자 표시라 화면에서 사라진다. 이름에 든 & 를 그대로 보이게 한다."""
+    return text.replace("&", "&&")
 
 
 def status_icon(code: str, size: int = 14) -> QIcon:
@@ -986,6 +991,9 @@ class TextDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
         lay.addWidget(view)
+        copy = QPushButton(tr("전체 복사"))
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(text))
+        lay.addWidget(copy, 0, Qt.AlignRight)
 
 
 class ProgressDialog(QDialog):
@@ -1302,7 +1310,7 @@ class InteractiveRebaseDialog(QDialog):
             self.table.setCellWidget(row, 0, combo)
             for col, text in ((1, c.short), (2, c.subject)):
                 item = QTableWidgetItem(text)
-                item.setFlags(Qt.ItemIsEnabled)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)      # 고른 행이 보여야 ▲▼ 로 무엇이 움직이는지 안다
                 self.table.setItem(row, col, item)
         lay.addWidget(self.table)
 
@@ -1413,9 +1421,9 @@ class ConflictResolveDialog(QDialog):
         lay.addWidget(self.editor, 2)
 
         btn_row = QHBoxLayout()
-        use_ours = QPushButton(tr(f"① 전체 사용: {ours_name}"))
+        use_ours = QPushButton(amp(tr(f"① 전체 사용: {ours_name}")))
         use_ours.clicked.connect(lambda: self._use(0))
-        use_theirs = QPushButton(tr(f"② 전체 사용: {theirs_name}"))
+        use_theirs = QPushButton(amp(tr(f"② 전체 사용: {theirs_name}")))
         use_theirs.clicked.connect(lambda: self._use(1))
         btn_row.addWidget(use_ours)
         btn_row.addWidget(use_theirs)
@@ -1500,7 +1508,7 @@ class ConflictResolveDialog(QDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(2, 2, 2, 2)
-        lay.addWidget(QLabel(f"<b>{title}</b>"))
+        lay.addWidget(QLabel(f"<b>{html.escape(title)}</b>"))
         view = QPlainTextEdit()
         view.setReadOnly(True)
         view.setLineWrapMode(QPlainTextEdit.NoWrap)

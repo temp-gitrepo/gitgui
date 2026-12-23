@@ -33,7 +33,7 @@ from .models import FileChangeModel, LogModel, mark_branch, fmt_when
 from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictResolveDialog,
                       DiffPanel, encoding_name, GitignoreDialog, GraphDelegate, InteractiveRebaseDialog,
                       ProgressDialog, RemoteManagerDialog, RepoListWidget, RepoSettingsDialog, TextDialog,
-                      WorktreeAddDialog, _parse_refs, action_icon, avatar_pixmap,
+                      WorktreeAddDialog, _parse_refs, action_icon, amp, avatar_pixmap,
                       REPO_CURRENT_ROLE, LogView)
 from .workers import run_async, run_blocking
 
@@ -563,8 +563,8 @@ class MainWindow(QMainWindow):
         if not stashes:
             m.addAction(tr("(스태시 없음)")).setEnabled(False)
         for ref, msg in stashes:
-            m.addAction(tr(f"{ref}  {msg}  적용"), lambda r=ref, t=msg: self._stash_action("apply", r, t))
-            m.addAction(tr(f"{ref}  {msg}  꺼내기(pop)"),
+            m.addAction(amp(tr(f"{ref}  {msg}  적용")), lambda r=ref, t=msg: self._stash_action("apply", r, t))
+            m.addAction(amp(tr(f"{ref}  {msg}  꺼내기(pop)")),
                         lambda r=ref, t=msg: self._stash_action("pop", r, t))
 
     def apply_latest_stash(self):
@@ -607,8 +607,17 @@ class MainWindow(QMainWindow):
             self._do(lambda: self.client.rebase(ref))
 
     # ----------------------------------------------------------- repo open
+    def _no_git(self) -> bool:
+        """git 이 설치되지 않았으면 알린다."""
+        if shutil.which("git"):
+            return False
+        QMessageBox.critical(self, tr("오류"), tr("'git' 실행 파일을 찾을 수 없습니다. PATH를 확인하세요."))
+        return True
+
     def choose_repo(self):
         """폴더를 골라 연다. 저장소가 아니면 아래에서 저장소를 찾고, 없으면 새로 만들지 묻는다."""
+        if self._no_git():
+            return
         d = QFileDialog.getExistingDirectory(self, tr("Git 저장소 폴더 선택(없으면 새로 만듦)"),
                                              self.settings.value("last_repo", os.getcwd()))
         if not d:
@@ -807,7 +816,7 @@ class MainWindow(QMainWindow):
         self._do(apply, tr("저장소 설정 저장"))
 
     def _edit_git_config(self, scope: str):
-        if not self.client and scope == "local":
+        if not self.client and (scope == "local" or self._no_git()):
             return
         path = (self.client or GitClient(os.getcwd())).config_path(scope)
         self._edit_file(path, tr(f"Git 설정 편집 — {path}"))
@@ -825,11 +834,9 @@ class MainWindow(QMainWindow):
                                             "gitgui.sh 로 실행 중이면 그 폴더를 GITGUI_BINDS 에 넣고 다시 실행하세요.")
                 QMessageBox.warning(self, tr("폴더 없음"), message)
             return
-        try:
-            top = GitClient.find_repo(path)
-        except FileNotFoundError:
-            QMessageBox.critical(self, tr("오류"), tr("'git' 실행 파일을 찾을 수 없습니다. PATH를 확인하세요."))
+        if self._no_git():
             return
+        top = GitClient.find_repo(path)
         if not top:
             if not silent:
                 self._explain_open_failure(path)
@@ -1079,9 +1086,9 @@ class MainWindow(QMainWindow):
         elif path:
             cur = item.data(Qt.UserRole + 2)   # 지금 속한 그룹(없으면 None)
             menu.addAction(tr("그룹 생성…(이 저장소를 넣음)"), lambda: self._add_repo_group(path))
-            sub = menu.addMenu(tr("그룹 변경") + (tr(f"  (현재: {cur})") if cur else tr("  (현재: 그룹 없음)")))
+            sub = menu.addMenu(tr("그룹 변경") + (amp(tr(f"  (현재: {cur})")) if cur else tr("  (현재: 그룹 없음)")))
             for g in groups:
-                a = sub.addAction(g, lambda g=g: self._move_repo_to_group(path, g))
+                a = sub.addAction(amp(g), lambda g=g: self._move_repo_to_group(path, g))
                 a.setCheckable(True)
                 a.setChecked(g == cur)
                 a.setEnabled(g != cur)
@@ -1254,9 +1261,19 @@ class MainWindow(QMainWindow):
         commits, log_error = [], ""
         if names:
             try:
-                commits = client.log(refs=names)
+                # 오래된 브랜치에 있으면 최근 커밋 목록에 HEAD 가 없다. 현재 위치가 나올 때까지 더 읽는다
+                shown = "HEAD" in names or any(r.is_head and r.full in names for r in refs)
+                for limit in (800, 5000, 20000):
+                    commits = client.log(limit=limit, refs=names)
+                    if not shown or len(commits) < limit or any(c.hash == head for c in commits):
+                        break
             except GitError as e:      # 기록만 못 읽어도 저장소는 연다
                 log_error = str(e)
+        # log.excludeDecoration 설정이 현재 브랜치를 가리면 "HEAD" 만 와서 분리된 HEAD 로 보인다
+        here = next((r.full for r in refs if r.is_head), "")
+        for c in commits:
+            if here and re.match(r"HEAD(,|$)", c.refs):
+                c.refs = f"HEAD -> {here}" + c.refs[4:]
         on_step(4, total, tr("진행 중인 작업 확인 중"))
         op = client.current_operation()
         subs, worktrees = client.submodules(), client.worktree_list()   # 화면 스레드에서 git 을 부르지 않게 여기서 읽는다
@@ -1278,7 +1295,7 @@ class MainWindow(QMainWindow):
             # 가상 행은 맨 위에 두고, 선은 로그 맨 위 커밋이 아니라 실제 HEAD 커밋에 잇는다.
             # (예전에는 맨 위 커밋에 이어 브랜치가 여럿이면 엉뚱한 커밋에 붙어 현재 브랜치 배지와 떨어져 보였다.)
             in_log = any(c.hash == head for c in commits)
-            parent = head if in_log else (commits[0].hash if commits else "")
+            parent = head if in_log else ""     # HEAD 가 안 보이면(필터) 다른 커밋에 잇지 않는다
             wt = Commit(hash="", short="", parents=[parent] if parent else [],
                        author_name="", when=int(time.time()),
                        subject=tr(f"작업 트리 ({len(changed)}개 변경)"), current=True)
@@ -1293,6 +1310,10 @@ class MainWindow(QMainWindow):
             c.behind = st.behind   # 현재 브랜치 배지에 뒤처진 커밋 수(↓N)를 붙인다
         self.log_model.set_commits(commits)
         self._refs = refs
+        known = {r.full for r in refs}
+        if not self._ref_filter.keys() <= known:    # 지운 브랜치를 숨긴 기록이 남으면 같은 이름으로 새로 만든 브랜치가 안 보인다
+            self._ref_filter = {full: on for full, on in self._ref_filter.items() if full in known}
+            self._save_ref_filter()
         self._apply_highlight()
         self.log_view.graph_min = self.log_model.graph_width * GraphDelegate.COL_W + 300
         self.log_view.fit_message_column()
@@ -1700,8 +1721,8 @@ class MainWindow(QMainWindow):
                     else tr(f"바이너리 파일입니다. 어느 쪽 파일을 쓸까요?\n{path}"))
         box.setInformativeText(f"① {ours_name}\n② {theirs_name}" + (
             "\n\n" + tr("UTF-16 글 파일이라 git 이 바이너리로 봅니다. 줄 단위로 합칠 수 없으니 한쪽을 고르세요.") if utf16 else ""))
-        ours = box.addButton(f"① {ours_name}", QMessageBox.AcceptRole)
-        theirs = box.addButton(f"② {theirs_name}", QMessageBox.ActionRole)
+        ours = box.addButton(amp(f"① {ours_name}"), QMessageBox.AcceptRole)
+        theirs = box.addButton(amp(f"② {theirs_name}"), QMessageBox.ActionRole)
         box.addButton(tr("취소"), QMessageBox.RejectRole)
         box.exec()
         side = {ours: "ours", theirs: "theirs"}.get(box.clickedButton())
@@ -1717,18 +1738,20 @@ class MainWindow(QMainWindow):
         if not fc:
             return
         staged = view is self.staged_view
+        orig = fc.orig_path if staged and fc.index_status == "R" else None
         client = self.client
         self._diff_request += 1
         request = self._diff_request
         def read():
-            text = client.diff(fc.path, staged=staged, conflicted=fc.conflicted)
+            text = client.diff(fc.path, staged=staged, conflicted=fc.conflicted, orig_path=orig)
             return text, None if fc.conflicted else self._encoding_info(client, fc.path, staged=staged,
                                                                         orig_path=fc.orig_path)
         ok, res = run_blocking(self, read, tr("변경 내용 읽는 중"))
         if request != self._diff_request or client is not self.client:    # 그사이 다른 파일·저장소를 골랐다
             return
         text, info = res if ok else (res, None)
-        self.diff_panel.show_text(text, path=None if fc.conflicted else fc.path, staged=staged)
+        # 이름을 바꾼 파일의 헝크를 따로 내리면 이름 변경까지 풀린다. 충돌 화면처럼 보기만 한다
+        self.diff_panel.show_text(text, path=None if fc.conflicted or orig else fc.path, staged=staged)
         self._wt_diff = (view, fc.path)     # 새로고침 뒤에 같은 파일을 다시 보여 준다
         self._note_encoding(fc.path, lambda: self._show_wt_diff(view), info)
 
@@ -1843,7 +1866,7 @@ class MainWindow(QMainWindow):
         if folder:
             choices.append((tr(f"폴더 무시: {folder}/"), ["/" + ignore_pattern(folder) + "/"]))
         for label, pats in choices:
-            menu.addAction(label, lambda *_, pats=pats: self._ignore(pats))
+            menu.addAction(amp(label), lambda *_, pats=pats: self._ignore(pats))
 
     def _ignore(self, patterns):
         try:
@@ -2201,7 +2224,7 @@ class MainWindow(QMainWindow):
     def _checkout_branch(self, name: str, kind: str):
         """브랜치 체크아웃 공용 핸들러(브랜치 트리 더블클릭/우클릭, 그래프 행 더블클릭).
         원격 브랜치는 같은 이름 로컬 브랜치가 있으면 그걸, 없으면 트래킹 브랜치를 만든다."""
-        local = name.split("/", 1)[-1] if kind == "remote" else name
+        local = self.client.split_remote(name)[1] if kind == "remote" else name
         if self._ref_filter.pop(f"refs/heads/{local}", None) is not None:
             self._save_ref_filter()     # 그래프에서 숨긴 브랜치를 체크아웃하면 현재 위치가 보여야 한다
         if kind == "local":
@@ -2210,7 +2233,7 @@ class MainWindow(QMainWindow):
             if any(r.kind == "local" and r.name == local for r in self._read(self.client.refs) or []):
                 self._do(lambda: self.client.checkout(local))
             else:
-                self._do(lambda: self.client.checkout_new(local, name))
+                self._do(lambda: self.client.checkout_new(local, f"refs/remotes/{name}"))
 
     def _log_double_clicked(self, index):
         c = self.log_model.commit_at(index.row())
@@ -2261,9 +2284,12 @@ class MainWindow(QMainWindow):
             r = payload
             if r.kind in ("local", "remote"):
                 menu.addAction(tr("체크아웃"), lambda: self._checkout_branch(r.name, r.kind))
-                menu.addAction(tr("현재 브랜치에 머지…"), lambda: self._merge_ref(r.name, tr(f"'{r.name}' 브랜치")))
+                # 로컬에 "origin/x" 라는 브랜치가 있으면 짧은 이름은 그 로컬을 뜻한다
+                same = any(o.name == r.name and o.full != r.full and o.kind == "local" for o in self._refs)
+                ref = r.full if same else r.name
+                menu.addAction(tr("현재 브랜치에 머지…"), lambda: self._merge_ref(ref, tr(f"'{r.name}' 브랜치")))
                 menu.addAction(tr("현재 브랜치를 여기로 리베이스"),
-                               lambda: self._rebase_onto(r.name))
+                               lambda: self._rebase_onto(ref, r.name))
             if r.kind == "local":
                 menu.addSeparator()
                 menu.addAction(tr("이름 변경…"), lambda: self._rename_branch(r.name))
@@ -2312,7 +2338,7 @@ class MainWindow(QMainWindow):
         remotes = {r.name for r in refs if r.kind == "remote"}
         # 짝 원격 브랜치: 업스트림이 있으면 그것, 없으면 같은 이름의 origin/브랜치
         # 업스트림이 다른 이름이면(origin/main 에서 만든 브랜치) 짝이 아니다. 같이 지우자고 권하면 안 된다.
-        remote = me.upstream if me.upstream in remotes and me.upstream.split("/", 1)[-1] == name else \
+        remote = me.upstream if me.upstream in remotes and self.client.split_remote(me.upstream)[1] == name else \
             (f"origin/{name}" if f"origin/{name}" in remotes else "")
 
         box = QMessageBox(self)
@@ -2325,7 +2351,7 @@ class MainWindow(QMainWindow):
             text += tr("\n\n(짝이 되는 원격 브랜치는 없습니다)")
         box.setText(text)
         local_btn = box.addButton(tr("로컬만 삭제"), QMessageBox.AcceptRole)
-        both_btn = box.addButton(tr(f"로컬 + {remote} 삭제"), QMessageBox.DestructiveRole) if remote else None
+        both_btn = box.addButton(amp(tr(f"로컬 + {remote} 삭제")), QMessageBox.DestructiveRole) if remote else None
         box.addButton(tr("취소"), QMessageBox.RejectRole)
         box.exec()
         clicked = box.clickedButton()
@@ -2343,7 +2369,7 @@ class MainWindow(QMainWindow):
             if not self._do(lambda: self.client.delete_branch(name, force=True)):
                 return
         if clicked is both_btn:
-            r_name, r_branch = remote.split("/", 1)
+            r_name, r_branch = self.client.split_remote(remote)
             self._async(lambda on_progress=None:
                         self.client.delete_remote_branch(r_name, r_branch, on_progress=on_progress),
                         tr("원격 브랜치 삭제"))
@@ -2354,7 +2380,7 @@ class MainWindow(QMainWindow):
         """원격 브랜치(origin/x) 하나 삭제: 경고 후 push --delete(백그라운드)."""
         if "/" not in name:
             return
-        remote, branch = name.split("/", 1)
+        remote, branch = self.client.split_remote(name)
         if QMessageBox.warning(self, tr("원격 브랜치 삭제"),
                                tr(f"원격 '{remote}' 에서 '{branch}' 브랜치를 지웁니다. 되돌리기 어렵습니다.\n계속할까요?"),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -2688,7 +2714,7 @@ class MainWindow(QMainWindow):
         request = self._diff_request
 
         def read():
-            return (client.commit_file_diff(commit, fc.path),
+            return (client.commit_file_diff(commit, fc.path, fc.orig_path),
                     self._encoding_info(client, fc.path, commit=commit, orig_path=fc.orig_path))
         ok, res = run_blocking(self, read, tr("변경 내용 읽는 중"))
         if request != self._diff_request or client is not self.client:
@@ -2755,7 +2781,7 @@ class MainWindow(QMainWindow):
             sub = menu.addMenu(tr("브랜치 삭제"))
             for n, k in branches:
                 label = tr(f"{n} (로컬)…") if k == "local" else tr(f"{n} (원격)…")
-                sub.addAction(label, lambda n=n, k=k: self._delete_branch(n, k))
+                sub.addAction(amp(label), lambda n=n, k=k: self._delete_branch(n, k))
         menu.exec(self.log_view.viewport().mapToGlobal(pos))
         menu.deleteLater()
 

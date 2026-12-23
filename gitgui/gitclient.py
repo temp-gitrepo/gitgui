@@ -889,15 +889,16 @@ class GitClient:
         return {"garbled": looks_garbled(now), "best": (guess_encodings(now) or [None])[0],
                 "old": old_guess[0] if old_guess else None, "new": new_guess[0] if new_guess else None}
 
-    def _stageable_diff(self, opts: list, path: str, enc) -> str:
+    def _stageable_diff(self, opts: list, enc, *paths) -> str:
         """헝크를 적용할 수 있게 변환(textconv)하지 않은 내용을 보인다. 문서처럼 바이너리면 변환한 글을 보인다."""
         args = ["--literal-pathspecs", "diff", *opts, *_DIFF_OPTS]
-        text = self._diff_text(*args, "--no-textconv", "--", path, encoding=enc)
+        text = self._diff_text(*args, "--no-textconv", "--", *paths, encoding=enc)
         if "\nBinary files " in text and "\n@@ " not in text:
-            return self._diff_text(*args, "--", path, encoding=enc)
+            return self._diff_text(*args, "--", *paths, encoding=enc)
         return text
 
-    def diff(self, path: str, staged: bool, conflicted: bool = False) -> str:
+    def diff(self, path: str, staged: bool, conflicted: bool = False, orig_path: str = None) -> str:
+        """orig_path(이름을 바꾸기 전 경로)를 주면 파일 전체가 아니라 실제로 바뀐 줄만 나온다."""
         enc = self.encoding_override.get(path)
         # 앞뒤 줄이 3줄보다 적으면(diff.context=0 설정) 헝크를 적용할 수 없다
         around = self._run("config", "--get", "diff.context", check=False).strip()
@@ -905,9 +906,11 @@ class GitClient:
         if conflicted:
             return self._diff_text("--literal-pathspecs", "diff", *_DIFF_OPTS, "--", path)
         if staged:
-            return self._stageable_diff(["--cached", around], path, enc)
+            if orig_path:
+                return self._stageable_diff(["--cached", "-M", around], enc, orig_path, path)
+            return self._stageable_diff(["--cached", around], enc, path)
         # untracked 파일은 diff 가 비어서 나오므로 내용 자체를 보여준다
-        fc_new = self._on_paths(["status", "--porcelain"], [path], check=False)
+        fc_new = self._on_paths(["status", "--porcelain", "-unormal"], [path], check=False)
         if fc_new.startswith("??"):
             full = os.path.join(self.workdir, path)
             # 전체가 추적 안 된 디렉터리는 git status 가 파일 하나처럼 한 줄로
@@ -931,7 +934,7 @@ class GitClient:
             except OSError as e:
                 return tr(f"(파일을 읽을 수 없음: {e})")
             return "".join(f"+{ln}\n" for ln in (body[:-1] if body.endswith("\n") else body).split("\n") if body)
-        return self._stageable_diff([around], path, enc)
+        return self._stageable_diff([around], enc, path)
 
     def conflict_versions(self, path: str, encoding: str = None) -> dict:
         """충돌 파일의 base(:1)/ours(:2)/theirs(:3) 버전. 추가/삭제 충돌이라 해당 스테이지가
@@ -1066,17 +1069,18 @@ class GitClient:
             files.append(FileChange(next(tokens, ""), code, code, orig))
         return files
 
-    def commit_file_diff(self, commit_hash: str, path: str) -> str:
+    def commit_file_diff(self, commit_hash: str, path: str, orig_path: str = None) -> str:
+        paths = ["-M", "--format=", commit_hash, "--", orig_path, path] if orig_path else \
+            ["--format=", commit_hash, "--", path]
         enc = self.encoding_override.get(path)
         if enc:
             proc = subprocess.run([*_GIT, "--literal-pathspecs",
-                                   "show", *_DIFF_OPTS, "-m", "--first-parent", "--format=", commit_hash, "--", path],
+                                   "show", *_DIFF_OPTS, "-m", "--first-parent", *paths],
                                   cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   creationflags=_NO_WINDOW, env=_git_env())
             head, mark, body = proc.stdout.partition(b"\n@@")
             return head.decode("utf-8", "replace") + (mark + body).decode(enc, "replace").replace("\r\n", "\n")
-        return self._mixed_text("--literal-pathspecs", "show", *_DIFF_OPTS, "-m", "--first-parent", "--format=",
-                                commit_hash, "--", path)
+        return self._mixed_text("--literal-pathspecs", "show", *_DIFF_OPTS, "-m", "--first-parent", *paths)
 
     def apply_patch(self, patch_text: str, cached: bool = False, reverse: bool = False):
         """단일 헝크 패치 적용(헝크 단위 스테이지/언스테이지/되돌리기).
@@ -1109,7 +1113,12 @@ class GitClient:
         return self._run("reflog", "--date=iso", f"-n{limit}", check=False)
 
     def blame(self, path: str) -> str:
-        return self._mixed_text("--literal-pathspecs", "blame", "-w", "--date=short", "--", path)
+        try:
+            return self._mixed_text("--literal-pathspecs", "blame", "-w", "--date=short", "--", path, check=True)
+        except GitError:
+            if path in self.tracked_files() and self.head_hash():
+                raise
+            return ""       # 추적하지 않는 파일. 화면이 그렇게 안내한다
 
     def file_log(self, path: str, limit: int = 300) -> str:
         fmt = "%h  %ad  %an : %s"
@@ -1212,8 +1221,11 @@ class GitClient:
     def fsck(self) -> str:
         return self._run("fsck", "--no-progress", check=False)
 
+    # commit.cleanup=strip 설정이면 "#1234 수정" 처럼 # 로 시작하는 줄을 git 이 주석으로 보고 지운다
+    _AS_TYPED = ["--cleanup=whitespace"]
+
     def commit(self, message: str, amend=False) -> str:
-        args = ["commit", "-m", message]
+        args = ["commit", *self._AS_TYPED, "-m", message]
         if amend:
             args.append("--amend")
         try:
@@ -1277,7 +1289,7 @@ class GitClient:
                     or self._on_paths(["ls-files"], [p]).strip()])
         if not self._on_paths(["status", "--porcelain"], paths, check=False).strip():
             raise GitError(["commit"], 1, "", tr("고른 파일에 커밋할 변경이 없습니다."))
-        return self._run("--literal-pathspecs", "commit", "--only", "-m", message, "--", *paths)
+        return self._run("--literal-pathspecs", "commit", *self._AS_TYPED, "--only", "-m", message, "--", *paths)
 
     def last_commit_message(self) -> str:
         return self.commit_message("HEAD")
@@ -1394,7 +1406,7 @@ class GitClient:
 
     def amend_message(self, message: str):
         """HEAD 커밋 메시지만 바꾼다(--only: 스테이지된 변경은 끼워 넣지 않음)."""
-        return self._run("commit", "--amend", "--only", "-m", message)
+        return self._run("commit", *self._AS_TYPED, "--amend", "--only", "-m", message)
 
     def format_patch(self, commit_hash: str, out_dir: str) -> str:
         """커밋 하나를 .patch 파일로 저장하고 만든 파일 경로를 돌려준다."""
@@ -1421,7 +1433,9 @@ class GitClient:
             env = _git_env()
             env["GIT_SEQUENCE_EDITOR"] = "cp " + shlex.quote(todo_path.replace("\\", "/"))
             # missingCommitsCheck: 사용자가 창에서 drop 을 골랐으므로 git 이 다시 따지지 않게 한다
-            cmd = [*_GIT, "-c", "rebase.missingCommitsCheck=ignore",
+            # 스쿼시는 안내 글을 주석으로 붙였다가 지운다. 주석 문자가 # 이면 "#1234 수정" 같은 메시지까지 지워진다
+            squash = re.search(r"^s ", todo_text, re.M)
+            cmd = [*_GIT, *(self._COMMENT if squash else []), "-c", "rebase.missingCommitsCheck=ignore",
                    "-c", "rebase.autoStash=true", "rebase", "-i", base]
             proc = subprocess.run(
                 cmd, cwd=self.workdir, env=env,
@@ -1438,11 +1452,37 @@ class GitClient:
             except OSError:
                 pass
 
-    def operation_continue(self, op: str) -> str:
-        if op == "merge":
-            return self._run("commit", "--no-edit")
+    _COMMENT = ["-c", "core.commentChar=\x01"]      # 커밋 메시지에 쓰일 리 없는 문자
+
+    def _keep_hash_lines(self) -> list:
+        """이어 가는 커밋의 메시지에서 # 로 시작하는 줄이 지워지지 않게 하는 옵션.
+        git 이 메시지 끝에 붙인 충돌 파일 목록은 주석으로 지워지지 않게 되므로 여기서 뺀다."""
+        gd = self._git_dir()
         try:
-            out = self._run(op, "--continue")
+            with open(os.path.join(gd, "rebase-merge", "message-squash"), "rb") as f:
+                if not f.read(1) == b"\x01":      # 터미널에서 시작한 스쿼시는 그때의 주석 문자를 써야 이어진다
+                    return []
+        except OSError:
+            pass
+        for name in ("MERGE_MSG", os.path.join("rebase-merge", "message")):
+            try:
+                with open(os.path.join(gd, name), "r+b") as f:
+                    old = f.read()
+                    new = re.sub(rb"(?m)\n*^(\S) Conflicts:\n(?:\1\t.*\n?)+", b"\n", old)
+                    if new != old:
+                        f.seek(0)
+                        f.write(new)
+                        f.truncate()
+            except OSError:
+                pass
+        return self._COMMENT
+
+    def operation_continue(self, op: str) -> str:
+        keep = self._keep_hash_lines()
+        if op == "merge":
+            return self._run("commit", *self._AS_TYPED, "--no-edit")
+        try:
+            out = self._run(*keep, op, "--continue")
         except GitError:
             if self.unmerged():
                 return self._next_conflict()
@@ -1611,6 +1651,11 @@ class GitClient:
         out = self._run_streaming(*args, on_progress=on_progress, cancelable=False)
         self._after_autostash(args)
         return out
+
+    def split_remote(self, name: str) -> tuple:
+        """"origin/feature/a" → ("origin", "feature/a"). 원격 이름에도 / 가 있을 수 있어 등록된 이름과 맞춰 본다."""
+        remote = max((r for r in self.remotes() if name.startswith(r + "/")), key=len, default=name.split("/", 1)[0])
+        return remote, name[len(remote) + 1:]
 
     def default_remote(self) -> str:
         """origin 이 있으면 origin, 없으면 등록된 첫 원격."""
