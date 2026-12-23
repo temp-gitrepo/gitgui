@@ -262,6 +262,8 @@ class _DiffPane(QPlainTextEdit):
     goto_next_hunk/goto_prev_hunk 로 이동한 헝크는 테두리로 감싸 강조한다.
     """
 
+    peer = None     # 나란히 보기의 반대쪽
+
     def __init__(self, parent=None, interactive: bool = False):
         super().__init__(parent)
         self.setReadOnly(True)
@@ -287,11 +289,14 @@ class _DiffPane(QPlainTextEdit):
         self._update_line_number_area_width()
 
     # ------------------------------------------------------ 줄 색칠
+    _BREAKS = {0x0D: "␍", 0x2028: "␤", 0x2029: "␤", 0xFDD0: "\ufffd", 0xFDD1: "\ufffd"}
+
     def set_lines(self, lines: list, fmts: list, backgrounds: dict):
         """글을 넣고 보이는 줄만 칠한다. 나머지는 스크롤해서 보일 때 칠한다(큰 diff 에서 화면이 멈추지 않게).
         fmts[i]: 글자 서식, 구간 목록을 만드는 함수, 또는 None. backgrounds: {줄: 배경색 이름}."""
         self._fmts, self._backgrounds, self._painted = [], {}, set()    # 글을 바꾸는 동안에는 칠하지 않는다
-        self.setPlainText("\n".join(lines))
+        # 줄 가운데의 CR 등을 Qt 는 새 줄로 나눈다. 그러면 좌우가 어긋나고 우클릭이 다른 헝크를 고르므로 기호로 바꾼다
+        self.setPlainText(("\n".join(lines) + "\n").replace("\r\n", "\n")[:-1].translate(self._BREAKS))
         self._fmts, self._backgrounds = fmts, backgrounds
         self._paint_visible_rows()
 
@@ -326,6 +331,15 @@ class _DiffPane(QPlainTextEdit):
                 cur.setPosition(block.position() + end, QTextCursor.KeepAnchor)
                 cur.setCharFormat(f)
         cur.endEditBlock()
+
+    def changeEvent(self, event):
+        """Ctrl+휠로 글자 크기를 바꾸면 반대쪽도 같이 바꾼다(한쪽만 바뀌면 줄이 어긋난다)."""
+        super().changeEvent(event)
+        if event.type() == QEvent.FontChange and self.peer is not None:
+            self._update_line_number_area_width()
+            self._paint_visible_rows()
+            if self.peer.font() != self.font():
+                self.peer.setFont(self.font())
 
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
@@ -533,6 +547,7 @@ class SideBySideDiffView(QWidget):
         self.left = _DiffPane(self, interactive=interactive)
         self.right = _DiffPane(self, interactive=interactive)
         self.right._side = "R"
+        self.left.peer, self.right.peer = self.right, self.left
         self._connector = _DiffConnector(self.left, self.right)
         lay.addWidget(self.left)
         lay.addWidget(self._connector)
@@ -796,6 +811,7 @@ class DiffPanel(QWidget):
         self._enc_combo.activated.connect(lambda i: self._on_encoding(self._enc_combo.itemData(i)))
         self._enc_band.layout().addWidget(self._enc_combo)
         self._on_encoding = None
+        self._shown = ("", None, False)
         self._enc_band.hide()
         lay.addWidget(self._enc_band)
 
@@ -819,11 +835,24 @@ class DiffPanel(QWidget):
 
     def show_text(self, text: str, path: str = None, staged: bool = False):
         self._enc_band.hide()
+        self._shown = (text, path, staged)
         self.view.show_text(text, path=path, staged=staged)
         has_hunks = bool(self.view._hunks)
         self._prev_hunk_btn.setEnabled(has_hunks)
         self._next_hunk_btn.setEnabled(has_hunks)
         self.title_label.setText(_diff_title(text or "", self.view._hunks))
+
+
+    def restyle(self):
+        """테마가 바뀌면 보던 자리 그대로 새 색으로 다시 칠한다."""
+        v, (text, path, staged) = self.view, self._shown
+        bar, nav, marks = v.left.verticalScrollBar(), v._nav_index, v.left._nav_highlight
+        pos = bar.value()
+        v.show_text(text, path=path, staged=staged)
+        v._nav_index = nav
+        v.left._nav_highlight = v.right._nav_highlight = marks
+        bar.setValue(pos)
+        self.title_label.setText(_diff_title(text or "", v._hunks))
 
 
 # diff 파일 상태 → (글자, 색). 색만으로 구분하지 않도록 글자를 같이 쓴다.

@@ -14,13 +14,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon,
-                           QKeySequence, QPainter, QPalette, QPen, QPixmap)
+                           QKeySequence, QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QLabel, QLineEdit, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QScrollArea, QSplitter, QStackedWidget,
-                               QStyleFactory, QTableView, QTextBrowser, QToolBar,
+                               QTableView, QTextBrowser, QToolBar,
                                QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
@@ -116,6 +116,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "log_view"):
             for w in (self.log_view, self.repo_list, self.tree):
                 w.viewport().update()
+            self.diff_panel.restyle()
             if self.client:
                 self.refresh()
 

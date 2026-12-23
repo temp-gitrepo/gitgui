@@ -2,7 +2,6 @@
 """QApplication 부트스트랩."""
 from __future__ import annotations
 
-import os
 import sys
 
 from PySide6.QtCore import QSettings

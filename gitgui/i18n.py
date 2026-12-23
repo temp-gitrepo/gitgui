@@ -57,11 +57,11 @@ def install_qt_translation(app):
 
 def _build_patterns():
     from .i18n_en import EN
-    pats = []
+    pats = []      # 값이 빈 글일 수도 있다(덧붙일 경고가 없는 확인 창 등)
     for ko, en in EN.items():
         if "{}" not in ko:
             continue
-        rx = "".join("(.+?)" if part == "{}" else re.escape(part) for part in re.split(r"(\{\})", ko))
+        rx = "".join("(.*?)" if part == "{}" else re.escape(part) for part in re.split(r"(\{\})", ko))
         pats.append((re.compile("^" + rx + "$", re.S), en, len(ko.replace("{}", ""))))
     pats.sort(key=lambda p: -p[2])   # 고정 글자가 많은(더 구체적인) 틀을 먼저
     return pats

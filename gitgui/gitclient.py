@@ -386,6 +386,27 @@ class GitClient:
         if proc is not None and proc.poll() is None:
             _kill_tree(proc.pid)
 
+    def _remove_stale_locks(self, since: float):
+        """윈도우에서 강제로 끝낸 git 은 잠금 파일을 못 지운다. 남으면 다음 Fetch·Push 가 계속 실패한다.
+        받기·보내기가 쓰는 잠금 중 그 작업이 시작된 뒤에 생긴 것만 지운다(index.lock 은 건드리지 않는다)."""
+        git_dir = self._run("rev-parse", "--git-common-dir", check=False).strip()
+        if not git_dir:
+            return
+        git_dir = os.path.join(self.workdir, git_dir)
+        locks = [os.path.join(git_dir, n) for n in ("packed-refs.lock", "config.lock", "shallow.lock")]
+        locks += [os.path.join(cur, f) for cur, _dirs, files in os.walk(os.path.join(git_dir, "refs"))
+                  for f in files if f.endswith(".lock")]
+        for path in locks:
+            for _try in range(10):
+                try:
+                    if os.path.getmtime(path) >= since:
+                        os.remove(path)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    time.sleep(0.1)     # 끝낸 프로세스가 파일을 아직 놓지 않았다
+
     def _network_env(self) -> dict:
         """윈도우에서는 콘솔이 숨어 있어 ssh 가 서버 확인·키 암호를 물으면 끝없이 기다린다. 묻지 않고 실패하게 한다.
         사용자가 정한 ssh 명령은 그대로 두고 옵션만 덧붙인다. ssh 가 아니거나 암호 창(SSH_ASKPASS)이 있으면 손대지 않는다."""
@@ -417,6 +438,7 @@ class GitClient:
         def run():
             if cancelable and GitClient._cancel.is_set():
                 raise Cancelled()
+            started = time.time() - 2       # 파일 시각이 거친 디스크(FAT 은 2초)도 있다
             proc = subprocess.Popen(
                 cmd, cwd=self.workdir,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -438,6 +460,8 @@ class GitClient:
             proc.wait()
             GitClient._stream_proc = None
             if cancelable and proc.returncode != 0 and GitClient._cancel.is_set():
+                if os.name == "nt":
+                    self._remove_stale_locks(started)
                 raise Cancelled()
             return proc, "\n".join(lines)
         proc, out = run()
@@ -879,7 +903,7 @@ class GitClient:
                     body = read_text_file(full)
             except OSError as e:
                 return tr(f"(파일을 읽을 수 없음: {e})")
-            return "".join(f"+{ln}\n" for ln in body.splitlines())
+            return "".join(f"+{ln}\n" for ln in (body[:-1] if body.endswith("\n") else body).split("\n") if body)
         return self._diff_text("--literal-pathspecs", "diff", "--", path, encoding=enc)
 
     def conflict_versions(self, path: str, encoding: str = None) -> dict:
@@ -1168,7 +1192,7 @@ class GitClient:
             args.append("--amend")
         try:
             return self._run(*args)
-        except GitError as e:
+        except GitError:
             # 수정한 결과가 직전 커밋의 부모와 같아 빈 커밋이 되는지는 상태로 본다(git 의 오류 문장은 번역될 수 있다)
             if amend and self._run("rev-parse", "-q", "--verify", "HEAD^", check=False).strip() \
                     and not self._run("diff", "--cached", "--name-only", "HEAD^", check=False).strip():
@@ -1610,13 +1634,19 @@ class GitClient:
 
     def push_landed(self) -> bool:
         """취소한 Push 가 그래도 원격에 올라갔는지 본다. 올라갔으면 undo_push 로 되돌릴 수 있게 한다."""
-        rec = self._undo["pending"]
-        out = self._run_streaming("ls-remote", rec["remote"], rec["ref"])
-        self._undo.pop("pending", None)
-        if rec["before"] == rec["after"] or f"{rec['after']}\t{rec['ref']}" not in out.splitlines():
+        rec = self._undo.pop("pending")
+        if rec["before"] == rec["after"]:
             return False
-        self._undo["push"] = rec
-        return True
+        self._undo["push"] = rec        # 확인이 실패하거나 취소돼도 나중에 되돌릴 수 있게 먼저 적는다
+        if self._remote_tip(rec) == rec["after"]:
+            return True
+        self._undo.pop("push", None)
+        return False
+
+    def _remote_tip(self, rec: dict) -> str:
+        """원격 브랜치가 지금 가리키는 커밋. 없으면 빈 문자열."""
+        out = self._run_streaming("ls-remote", rec["remote"], rec["ref"])
+        return next((line.split("\t")[0] for line in out.splitlines() if line.endswith("\t" + rec["ref"])), "")
 
     def undo_push(self, on_progress=None) -> str:
         """원격 브랜치를 마지막 Push 전으로 돌린다(새로 만든 브랜치면 지운다).
@@ -1627,9 +1657,16 @@ class GitClient:
         try:
             out = self._run_streaming(*args, on_progress=on_progress)
         except GitError as e:
-            if "stale info" in str(e):
+            try:
+                tip = self._remote_tip(rec)
+            except GitError:        # 연결이 안 되면 처음 오류를 보여 준다
+                tip = None
+            if tip == rec["before"]:      # 앞서 취소가 끝났거나 처음부터 올라가지 않았다
+                out = ""
+            elif "stale info" in str(e):
                 raise GitError(args, 1, "", tr("Push 뒤에 원격 브랜치가 바뀌어 취소하지 않았습니다. 다른 사람이 올린 커밋이 사라질 수 있습니다."))
-            raise
+            else:
+                raise
         self._undo.pop("push", None)
         if rec["upstream"] is not None and not rec["before"]:       # 그 Push 가 정한 업스트림도 전으로
             name = rec["branch"].replace("refs/heads/", "", 1)
