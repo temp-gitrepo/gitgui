@@ -7,6 +7,7 @@ import html
 import os
 import re
 import time
+from functools import partial
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap,
@@ -267,6 +268,7 @@ class _DiffPane(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
         f = theme.mono_font()
         self.setFont(f)
+        self._fmts, self._backgrounds, self._painted = [], {}, set()
         self._nav_highlight = None   # [(start_row, end_row), ...] — 이전/다음 변경으로 강조할, 실제로 바뀐 줄 묶음
         self._hunks: list = []       # [(start_row, end_row, ndel, nadd, patch), ...]
         self._interactive = interactive
@@ -283,6 +285,52 @@ class _DiffPane(QPlainTextEdit):
         self._line_number_area = _LineNumberArea(self)
         self.updateRequest.connect(self._update_line_number_area)
         self._update_line_number_area_width()
+
+    # ------------------------------------------------------ 줄 색칠
+    def set_lines(self, lines: list, fmts: list, backgrounds: dict):
+        """글을 넣고 보이는 줄만 칠한다. 나머지는 스크롤해서 보일 때 칠한다(큰 diff 에서 화면이 멈추지 않게).
+        fmts[i]: 글자 서식, 구간 목록을 만드는 함수, 또는 None. backgrounds: {줄: 배경색 이름}."""
+        self._fmts, self._backgrounds, self._painted = [], {}, set()    # 글을 바꾸는 동안에는 칠하지 않는다
+        self.setPlainText("\n".join(lines))
+        self._fmts, self._backgrounds = fmts, backgrounds
+        self._paint_visible_rows()
+
+    def _paint_visible_rows(self):
+        first = self.firstVisibleBlock()
+        rows = self.viewport().height() // max(1, self.fontMetrics().height()) + 2
+        block, todo = first, []
+        while block.isValid() and block.blockNumber() < min(first.blockNumber() + rows, len(self._fmts)):
+            if block.blockNumber() not in self._painted:
+                todo.append(block)
+            block = block.next()
+        if not todo:
+            return
+        cur = QTextCursor(self.document())
+        cur.beginEditBlock()    # 줄마다 다시 배치하지 않게 한 묶음으로 칠한다
+        for block in todo:
+            row = block.blockNumber()
+            self._painted.add(row)
+            name = self._backgrounds.get(row)
+            if name:
+                bf = QTextBlockFormat()
+                bf.setBackground(theme.qc(name))
+                cur.setPosition(block.position())
+                cur.setBlockFormat(bf)
+            fmt, text = self._fmts[row], block.text()
+            if fmt is None:
+                continue
+            for start, end, f in fmt() if callable(fmt) else [(0, len(text), fmt)]:
+                # Qt 는 UTF-16 단위로 센다. 이모지처럼 두 칸인 글자 뒤는 파이썬 위치와 어긋난다.
+                start, end = (len(text[:i].encode("utf-16-le", "surrogatepass")) // 2 for i in (start, end))
+                cur.setPosition(block.position() + start)
+                cur.setPosition(block.position() + end, QTextCursor.KeepAnchor)
+                cur.setCharFormat(f)
+        cur.endEditBlock()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        if dy:
+            self._paint_visible_rows()
 
     # ------------------------------------------------------ 줄 번호 칸
     def set_line_numbers(self, nums: list):
@@ -308,6 +356,7 @@ class _DiffPane(QPlainTextEdit):
         cr = self.contentsRect()
         self._line_number_area.setGeometry(
             QRect(cr.left(), cr.top(), self._line_number_area_width(), cr.height()))
+        self._paint_visible_rows()
 
     def _paint_line_numbers(self, event):
         painter = QPainter(self._line_number_area)
@@ -516,14 +565,15 @@ class SideBySideDiffView(QWidget):
 
     def show_text(self, text: str, path: str = None, staged: bool = False):
         left_lines, right_lines, lfmt, rfmt, groups, hunks, lnum, rnum = self._split(text or "")
-        self._fill(self.left, left_lines, lfmt)
-        self._fill(self.right, right_lines, rfmt)
         # 변경 줄은 글자 뒤만이 아니라 줄 전체 폭을 칠하고, 반대편의 빈 채움 줄은
         # 회색으로 칠해 "이쪽엔 대응하는 줄이 없다"를 보이게 한다.
+        lbg, rbg = {}, {}
         for start, ndels, nadds in groups:
-            n = max(ndels, nadds)
-            self._paint_rows(self.left, start, ndels, n, theme.c("diff_del_bg"))
-            self._paint_rows(self.right, start, nadds, n, theme.c("diff_add_bg"))
+            for i in range(max(ndels, nadds)):
+                lbg[start + i] = "diff_del_bg" if i < ndels else "diff_filler"
+                rbg[start + i] = "diff_add_bg" if i < nadds else "diff_filler"
+        self.left.set_lines(left_lines, lfmt, lbg)
+        self.right.set_lines(right_lines, rfmt, rbg)
         self.left.set_line_numbers(lnum)
         self.right.set_line_numbers(rnum)
         self._connector.set_groups(groups)
@@ -535,46 +585,6 @@ class SideBySideDiffView(QWidget):
             pane._ctx_path, pane._ctx_staged = path, staged
             pane._nav_highlight = None
             pane.viewport().update()
-
-    @staticmethod
-    def _paint_rows(pane, start, used, total, color):
-        cur = QTextCursor(pane.document())
-        cur.beginEditBlock()    # 줄마다 다시 배치하지 않게 한 묶음으로 칠한다
-        for i in range(total):
-            block = pane.document().findBlockByNumber(start + i)
-            if not block.isValid():
-                break
-            bf = QTextBlockFormat()
-            bf.setBackground(QColor(color if i < used else theme.c("diff_filler")))
-            cur.setPosition(block.position())
-            cur.setBlockFormat(bf)
-        cur.endEditBlock()
-
-    @staticmethod
-    def _fill(pane, lines, fmts):
-        pane.setPlainText("\n".join(lines))
-        cur = pane.textCursor()
-        block = pane.document().firstBlock()
-        i = 0
-        cur.beginEditBlock()
-        while block.isValid():
-            fmt = fmts[i] if i < len(fmts) else None
-            if isinstance(fmt, list):
-                # 글자 단위 구간 목록 — 수정된 줄에서 실제로 달라진 부분만 진하게.
-                text = block.text()
-                for start, end, f in fmt:
-                    # Qt 는 UTF-16 단위로 센다. 이모지처럼 두 칸인 글자 뒤는 파이썬 위치와 어긋난다.
-                    start, end = (len(text[:i].encode("utf-16-le", "surrogatepass")) // 2 for i in (start, end))
-                    cur.setPosition(block.position() + start)
-                    cur.setPosition(block.position() + end, QTextCursor.KeepAnchor)
-                    cur.setCharFormat(f)
-            elif fmt is not None:
-                cur.setPosition(block.position())
-                cur.setPosition(block.position() + block.length() - 1, QTextCursor.KeepAnchor)
-                cur.setCharFormat(fmt)
-            block = block.next()
-            i += 1
-        cur.endEditBlock()
 
     @staticmethod
     def _split(text):
@@ -631,8 +641,8 @@ class SideBySideDiffView(QWidget):
                 lnum.append(old_no + i if d else None)
                 rnum.append(new_no + i if a else None)
                 if d and a:
-                    lfmt.append(char_spans(d, a, is_left=True))
-                    rfmt.append(char_spans(d, a, is_left=False))
+                    lfmt.append(partial(char_spans, d, a, True))      # 비교는 그 줄이 보일 때 한다
+                    rfmt.append(partial(char_spans, d, a, False))
                 else:
                     lfmt.append(fmt_del if d else None)
                     rfmt.append(fmt_add if a else None)
@@ -1033,6 +1043,8 @@ class ProgressDialog(QDialog):
         self.accept()
 
     def update_line(self, line: str):
+        if self._cancel_sent:
+            return
         self._has_detail = True
         self.label.setText(line)
         m = self._PERCENT.search(line)

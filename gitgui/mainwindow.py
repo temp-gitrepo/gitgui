@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -1936,7 +1937,10 @@ class MainWindow(QMainWindow):
         on_ok: 성공했을 때 UI 스레드에서 이어서 할 일(예: 클론한 저장소 열기)."""
         self.status_label.setText(f"{label}…")
         # 모달: 작업 중에 저장소 바꾸기·체크아웃·되돌리기·종료가 끼어들지 못하게
-        dlg = ProgressDialog(self, label, modal=True)
+        # 취소: 받기·보내기만 끊는다. Pull 의 합치기는 시작되면 끝까지 간다(gitclient.pull).
+        GitClient.reset_cancel()
+        dlg = ProgressDialog(self, label, modal=True, cancelable=True)
+        dlg.canceled.connect(lambda: threading.Thread(target=GitClient.cancel_streaming, daemon=True).start())
         dlg.show()
         self._progress_dlg = dlg   # GC 로 바로 사라지지 않게 붙잡아 둠
 
@@ -1950,7 +1954,9 @@ class MainWindow(QMainWindow):
         run_async(self, fn, on_done=_done, on_progress=dlg.update_line)
 
     def _async_done(self, ok, msg, label):
-        if not ok:
+        if not ok and msg == str(Cancelled()):
+            self.statusBar().showMessage(tr(f"{label}: 취소했습니다"), 5000)
+        elif not ok:
             QMessageBox.critical(self, tr(f"{label} 실패"), msg)
         elif msg.strip():
             self.statusBar().showMessage(f"{label}: {msg.strip().splitlines()[-1]}", 5000)

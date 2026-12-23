@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -260,9 +261,33 @@ class Cancelled(Exception):
 _TRUST_LOCK = threading.Lock()
 
 
+def _kill_tree(pid: int):
+    """git 과 git 이 띄운 하위 프로세스(ssh, git-remote-https 등)를 함께 끝낸다. git 만 끝내면 ssh 가 남아 계속 기다린다."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+        return
+    kids = {}
+    for line in subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE,
+                               encoding="ascii", errors="replace").stdout.splitlines():
+        child, parent = map(int, line.split())
+        kids.setdefault(parent, []).append(child)
+    tree = [pid]
+    for p in tree:
+        tree += kids.get(p, [])
+    for p in tree:
+        try:
+            os.kill(p, signal.SIGTERM)      # git 이 잠금 파일을 정리하고 끝나게 한다
+        except OSError:
+            pass
+
+
 class GitClient:
     # 지금 실행 중인 git 명령(진행 팝업의 진행 상태 칸에 보여줌). 문자열 대입이라 스레드 간 읽기 안전.
     last_command = ""
+    # 네트워크 작업 취소. 진행 창이 모달이라 취소할 수 있는 작업은 한 번에 하나뿐이다.
+    _cancel = threading.Event()
+    _stream_proc = None
 
     def __init__(self, workdir: str):
         self.notice = ""    # 성공했지만 사용자에게 알려야 하는 말(화면이 보여 주고 비운다)
@@ -347,7 +372,34 @@ class GitClient:
         except GitError as e:
             return False, f"{e}\n{e.stdout}" if e.stderr.strip() else str(e)   # stderr 가 비면 메시지가 곧 stdout 이다
 
-    def _run_streaming(self, *args, on_progress=None, check=True) -> str:
+    @staticmethod
+    def reset_cancel():
+        GitClient._cancel.clear()
+
+    @staticmethod
+    def cancel_streaming():
+        """받기·보내기 중인 git 을 끊는다(다른 스레드에서 불러도 된다)."""
+        GitClient._cancel.set()
+        proc = GitClient._stream_proc
+        if proc is not None and proc.poll() is None:
+            _kill_tree(proc.pid)
+
+    def _network_env(self) -> dict:
+        """윈도우에서는 콘솔이 숨어 있어 ssh 가 서버 확인·키 암호를 물으면 끝없이 기다린다. 묻지 않고 실패하게 한다.
+        사용자가 정한 ssh 명령은 그대로 두고 옵션만 덧붙인다. ssh 가 아니거나 암호 창(SSH_ASKPASS)이 있으면 손대지 않는다."""
+        env = _git_env()
+        if os.name != "nt" or env.get("SSH_ASKPASS") or (env.get("GIT_SSH") and not env.get("GIT_SSH_COMMAND")):
+            return env
+        cmd = env.get("GIT_SSH_COMMAND") or self._run("config", "--get", "core.sshCommand", check=False).strip() or "ssh"
+        try:
+            program = re.split(r"[/\\]", shlex.split(cmd)[0])[-1].lower()
+        except (ValueError, IndexError):
+            return env
+        if program in ("ssh", "ssh.exe"):
+            env["GIT_SSH_COMMAND"] = cmd + " -o BatchMode=yes"
+        return env
+
+    def _run_streaming(self, *args, on_progress=None, check=True, cancelable=True) -> str:
         """fetch/pull/push 처럼 오래 걸리고 진행률(%)을 내보내는 명령용.
 
         git 이 --progress 로 내보내는 줄은 터미널에 붙어있지 않으면 보통 '\\r' 로
@@ -358,13 +410,21 @@ class GitClient:
         cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
         GitClient.last_command = "git " + " ".join(args)[:100]
 
+        env = self._network_env()
+
         def run():
+            if cancelable and GitClient._cancel.is_set():
+                raise Cancelled()
             proc = subprocess.Popen(
                 cmd, cwd=self.workdir,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 encoding="utf-8", errors="replace",
-                creationflags=_NO_WINDOW, env=_git_env(),
+                creationflags=_NO_WINDOW, env=env,
             )
+            if cancelable:
+                GitClient._stream_proc = proc
+                if GitClient._cancel.is_set():      # 띄우는 사이에 취소를 눌렀다
+                    _kill_tree(proc.pid)
             lines = []
             for raw_line in proc.stdout:
                 line = raw_line.rstrip("\r\n")
@@ -374,6 +434,9 @@ class GitClient:
                 if on_progress:
                     on_progress(line)
             proc.wait()
+            GitClient._stream_proc = None
+            if cancelable and proc.returncode != 0 and GitClient._cancel.is_set():
+                raise Cancelled()
             return proc, "\n".join(lines)
         proc, out = run()
         if proc.returncode != 0 and self._trust_if_refused(out):
@@ -381,6 +444,10 @@ class GitClient:
         if check and proc.returncode != 0:
             if "terminal prompts disabled" in out:
                 out = tr("원격 저장소에 로그인이 필요합니다. 터미널에서 한 번 로그인해 자격 증명을 저장한 뒤 다시 하세요.") + "\n\n" + out
+            elif "Host key verification failed" in out:
+                out = tr("처음 접속하는 SSH 서버입니다. 터미널에서 ssh 로 한 번 접속해 서버를 확인한 뒤 다시 하세요.") + "\n\n" + out
+            elif "Permission denied (" in out:
+                out = tr("SSH 로그인이 거부됐습니다. 키가 서버에 등록됐는지 확인하세요. 키에 암호가 있으면 ssh-agent 에 키를 먼저 넣으세요(ssh-add).") + "\n\n" + out
             raise GitError(list(args), proc.returncode, out, "")
         return out
 
@@ -451,8 +518,17 @@ class GitClient:
     def clone(url: str, dest: str, on_progress=None) -> str:
         parent = os.path.dirname(os.path.abspath(dest)) or "."
         os.makedirs(parent, exist_ok=True)
-        return GitClient(parent)._run_streaming("clone", "--progress", "--", url, os.path.abspath(dest),
-                                                 on_progress=on_progress)
+        dest = os.path.abspath(dest)
+        existed = os.path.isdir(dest)
+        fresh = not os.path.lexists(dest) or (existed and not os.listdir(dest))
+        try:
+            return GitClient(parent)._run_streaming("clone", "--progress", "--", url, dest, on_progress=on_progress)
+        except Cancelled:
+            if fresh and os.path.isdir(dest):    # 받다 만 폴더를 남기지 않는다(전부터 내용이 있던 폴더는 건드리지 않는다)
+                shutil.rmtree(dest, onerror=_remove_readonly)
+                if existed:
+                    os.mkdir(dest)
+            raise
 
     @staticmethod
     def find_repos(root: str, max_depth: int = 8, on_step=None, is_cancelled=None) -> list:
@@ -557,10 +633,10 @@ class GitClient:
         return res
 
     def submodule_update(self) -> str:
-        return self._run("submodule", "update", "--init", "--recursive")
+        return self._run_streaming("submodule", "update", "--init", "--recursive", cancelable=False)
 
     def submodule_add(self, url: str, path: str) -> str:
-        return self._run("submodule", "add", url, path)
+        return self._run_streaming("submodule", "add", "--", url, path, cancelable=False)
 
     # ------------------------------------------------------------------ status
     # 보기 메뉴 "추적 안 되는 파일 표시" 토글(False 면 status 에서 ?? 파일을 뺀다)
@@ -1413,6 +1489,8 @@ class GitClient:
         args = [*config, "pull", "--progress", *self.PULL_MODES.get(mode, [])]
         # --prune: 원격에서 지운 브랜치를 낡은 기록으로 "이미 최신" 이라 하지 않게
         self._run_streaming("fetch", "--prune", "--progress", on_progress=on_progress)
+        if GitClient._cancel.is_set():      # 여기까지는 끊어도 안전하다. 합치기를 시작하면 끝까지 간다
+            raise Cancelled()
         self._refuse_overwriting("@{upstream}", args)
         if mode in self.PULL_MODES:     # 방금 받았으므로 다시 받지 않는다(검사한 것과 합치는 것이 같아진다)
             if not self._run("rev-parse", "-q", "--verify", "@{upstream}", check=False).strip():
@@ -1420,7 +1498,7 @@ class GitClient:
             # 인자 없는 rebase 는 pull 처럼 업스트림과 fork-point 를 쓴다
             args = [*config, "rebase"] if mode == "rebase" else \
                 [*config, "merge", "--progress", *self.PULL_MODES[mode][1:], "@{upstream}"]
-        out = self._run_streaming(*args, on_progress=on_progress)
+        out = self._run_streaming(*args, on_progress=on_progress, cancelable=False)
         self._after_autostash(args)
         return out
 
