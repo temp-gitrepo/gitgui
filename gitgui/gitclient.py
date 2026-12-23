@@ -288,6 +288,8 @@ class GitClient:
     # 네트워크 작업 취소. 진행 창이 모달이라 취소할 수 있는 작업은 한 번에 하나뿐이다.
     _cancel = threading.Event()
     _stream_proc = None
+    # 저장소마다 마지막 Pull·Push 를 취소할 자료. 저장소를 바꿨다 돌아와도 남고, 앱을 끄면 사라진다.
+    _undo_log = {}
 
     def __init__(self, workdir: str):
         self.notice = ""    # 성공했지만 사용자에게 알려야 하는 말(화면이 보여 주고 비운다)
@@ -1266,17 +1268,19 @@ class GitClient:
         """체크아웃한다. 커밋하지 않은 변경 때문에 거부되면 보관 → 체크아웃 → 되돌리기."""
         # --no-overwrite-ignore: 무시 파일(로컬 설정 등)을 말없이 덮어쓰지 않는다. 보관에도 안 들어가 되살릴 수 없다.
         # 끝의 "--": 브랜치가 그사이 지워졌고 같은 이름의 폴더가 있으면, git 이 폴더의 변경을 되돌려 버린다.
-        args = ["--no-overwrite-ignore", *args, "--"]
+        return self._keeping_changes("checkout", "--no-overwrite-ignore", *args, "--")
+
+    def _keeping_changes(self, *cmd):
         try:
-            return self._run("checkout", *args)
+            return self._run(*cmd)
         except GitError as refused:
             top = lambda: self._run("rev-parse", "-q", "--verify", "refs/stash", check=False).strip()
             before = top()
-            self._run("stash", "push", "-u", "-m", "checkout autostash", check=False)
+            self._run("stash", "push", "-u", "-m", f"{cmd[0]} autostash", check=False)
             if top() == before:             # 보관할 것이 없었다. 남의 stash 를 꺼내면 안 된다
                 raise refused
             try:
-                out = self._run("checkout", *args)
+                out = self._run(*cmd)
             except GitError:
                 self._run("stash", "pop", "--index", check=False)
                 raise
@@ -1291,7 +1295,7 @@ class GitClient:
             if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip() \
                     and not self._restore_binary_conflicts():
                 return out
-            raise GitError(["stash", "pop"], 1, "", tr("체크아웃은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n"
+            raise GitError(["stash", "pop"], 1, "", tr("작업은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n"
                            "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.")
                            + ("" if self.unmerged() else "\n\n" + str(e)))     # 충돌이면 git 의 영어 문장은 군더더기
         return out
@@ -1482,14 +1486,55 @@ class GitClient:
     PULL_MODES = {"rebase": ["--rebase"], "merge": ["--no-rebase", "--ff", "--no-edit"],
                   "ff": ["--no-rebase", "--ff-only"]}
 
+    @property
+    def _undo(self) -> dict:
+        return GitClient._undo_log.setdefault(os.path.normcase(self.workdir), {})
+
+    def undo_info(self, kind: str):
+        """마지막 "pull"/"push" 를 취소할 자료. 없으면 None. "pending" 은 취소를 눌러 결과를 모르는 Push."""
+        return self._undo.get(kind)
+
     def pull(self, mode="", on_progress=None):
+        """Pull 하고, 취소할 수 있게 전 위치를 적어 둔다. 합치는 중에 취소를 눌렀으면 끝난 뒤 전 상태로 돌린다."""
+        self._undo.pop("pull", None)
+        before, branch = self.head_hash(), self._run("symbolic-ref", "-q", "HEAD", check=False).strip()
+        busy = self.current_operation()     # 전부터 진행 중이던 작업은 취소해도 건드리지 않는다
+        try:
+            return self._pull(mode, on_progress)
+        except GitError:
+            op = self.current_operation()
+            if GitClient._cancel.is_set() and op and not busy:      # 충돌로 멈췄다
+                self.operation_abort(op)
+                raise Cancelled()
+            raise
+        finally:
+            after = self.head_hash()
+            if before and branch and after != before and not self.current_operation():
+                self._undo["pull"] = {"branch": branch, "before": before, "after": after}
+                if GitClient._cancel.is_set() and not self.unmerged():
+                    self.undo_pull()
+                    raise Cancelled()
+
+    def undo_pull(self) -> str:
+        """마지막 Pull 전 위치로 돌린다. 커밋하지 않은 변경은 남긴다."""
+        rec, args = self._undo["pull"], ["reset", "--keep"]
+        if self.current_operation() or self.unmerged():
+            raise GitError(args, 1, "", tr("진행 중인 작업이나 충돌이 있습니다. 먼저 끝내거나 중단한 뒤 다시 하세요."))
+        if self.head_hash() != rec["after"] or \
+                self._run("symbolic-ref", "-q", "HEAD", check=False).strip() != rec["branch"]:
+            raise GitError(args, 1, "", tr("Pull 뒤에 커밋했거나 브랜치를 바꿔서 취소할 수 없습니다. 그 커밋까지 사라지기 때문입니다."))
+        out = self._keeping_changes("reset", "--keep", rec["before"])
+        self._undo.pop("pull", None)
+        return out
+
+    def _pull(self, mode, on_progress):
         """mode: "rebase" / "merge" / "ff". 비우면 git 설정을 따른다."""
         # 커밋하지 않은 변경은 잠시 보관했다가 pull 뒤에 되돌린다(없으면 pull.rebase 설정에서 pull 이 거부된다)
         config = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true"]
         args = [*config, "pull", "--progress", *self.PULL_MODES.get(mode, [])]
         # --prune: 원격에서 지운 브랜치를 낡은 기록으로 "이미 최신" 이라 하지 않게
         self._run_streaming("fetch", "--prune", "--progress", on_progress=on_progress)
-        if GitClient._cancel.is_set():      # 여기까지는 끊어도 안전하다. 합치기를 시작하면 끝까지 간다
+        if GitClient._cancel.is_set():      # 여기까지는 끊어도 안전하다. 합치기는 끝까지 간 뒤 pull 이 되돌린다
             raise Cancelled()
         self._refuse_overwriting("@{upstream}", args)
         if mode in self.PULL_MODES:     # 방금 받았으므로 다시 받지 않는다(검사한 것과 합치는 것이 같아진다)
@@ -1525,19 +1570,72 @@ class GitClient:
         return remote, merge
 
     def push(self, set_upstream_branch: str = "", remote="", force=False, on_progress=None):
-        args = ["push", "--progress"]
+        args = ["push", "--progress", "--porcelain"]     # --porcelain: 원격이 어디서 어디로 바뀌었는지 읽는다
         if force:
             args.append("--force-with-lease")
         if set_upstream_branch:
             # 이름만 넘기면 그 이름의 로컬 브랜치가 올라간다. 지금 브랜치를 그 이름의 원격 브랜치로 보낸다.
-            args += ["--set-upstream", remote or self.default_remote(), f"HEAD:refs/heads/{set_upstream_branch}"]
+            target = remote or self.default_remote(), f"refs/heads/{set_upstream_branch}"
+            args += ["--set-upstream", target[0], f"HEAD:{target[1]}"]
         else:
             # 올릴 곳을 꼭 적는다. 생략하면 push.default=matching 설정에서 다른 브랜치까지 (강제) 올라간다.
             target = self.push_target()
             if target is None:
                 raise GitError(args, 1, "", tr("올릴 원격 브랜치가 정해지지 않았습니다. Push 버튼으로 원격 브랜치 이름을 정하세요."))
             args += [target[0], f"HEAD:{target[1]}"]
-        return self._run_streaming(*args, on_progress=on_progress)
+        remote, ref = target
+        branch = self._run("symbolic-ref", "-q", "HEAD", check=False).strip()
+        rec = {"remote": remote, "ref": ref, "after": self.head_hash(), "branch": branch,
+               # 취소하면 git 출력을 못 읽으므로 마지막으로 본 원격 위치를 적어 둔다. 비었으면 없던 브랜치
+               "before": self._rev(ref.replace("refs/heads/", f"refs/remotes/{remote}/", 1)),
+               "upstream": self._run("for-each-ref", "--format=%(upstream:short)", branch, check=False).strip()
+               if set_upstream_branch and branch else None}
+        self._undo.pop("push", None)
+        self._undo["pending"] = rec
+        try:
+            out = self._run_streaming(*args, on_progress=on_progress)
+        except GitError:
+            self._undo.pop("pending", None)
+            raise
+        moved = re.search(r"([ *+])\tHEAD:" + re.escape(ref) + r"\t(?:([0-9a-f]+)\.\.)?", out)
+        if GitClient._cancel.is_set() and moved:      # 취소보다 Push 가 먼저 끝났다
+            raise Cancelled()
+        self._undo.pop("pending", None)
+        if moved:
+            self._undo["push"] = dict(rec, before=self._rev(moved.group(2)) if moved.group(2) else "")
+        return "\n".join(line for line in out.splitlines() if line != "Done")
+
+    def _rev(self, name: str) -> str:
+        return self._run("rev-parse", "-q", "--verify", name, check=False).strip()
+
+    def push_landed(self) -> bool:
+        """취소한 Push 가 그래도 원격에 올라갔는지 본다. 올라갔으면 undo_push 로 되돌릴 수 있게 한다."""
+        rec = self._undo["pending"]
+        out = self._run_streaming("ls-remote", rec["remote"], rec["ref"])
+        self._undo.pop("pending", None)
+        if rec["before"] == rec["after"] or f"{rec['after']}\t{rec['ref']}" not in out.splitlines():
+            return False
+        self._undo["push"] = rec
+        return True
+
+    def undo_push(self, on_progress=None) -> str:
+        """원격 브랜치를 마지막 Push 전으로 돌린다(새로 만든 브랜치면 지운다).
+        원격이 내가 올린 그대로일 때만 한다. 그 뒤에 다른 사람이 올린 커밋은 지우지 않는다."""
+        rec = self._undo["push"]
+        args = ["push", "--progress", f"--force-with-lease={rec['ref']}:{rec['after']}",
+                rec["remote"], f"{rec['before']}:{rec['ref']}"]
+        try:
+            out = self._run_streaming(*args, on_progress=on_progress)
+        except GitError as e:
+            if "stale info" in str(e):
+                raise GitError(args, 1, "", tr("Push 뒤에 원격 브랜치가 바뀌어 취소하지 않았습니다. 다른 사람이 올린 커밋이 사라질 수 있습니다."))
+            raise
+        self._undo.pop("push", None)
+        if rec["upstream"] is not None and not rec["before"]:       # 그 Push 가 정한 업스트림도 전으로
+            name = rec["branch"].replace("refs/heads/", "", 1)
+            self._run("branch", *([f"--set-upstream-to={rec['upstream']}"] if rec["upstream"] else ["--unset-upstream"]),
+                      name, check=False)
+        return out
 
     # ---------------------------------------------------------------- misc
     def _git_dir(self) -> str:

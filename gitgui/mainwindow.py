@@ -421,6 +421,10 @@ class MainWindow(QMainWindow):
         self._act(m_remote, tr("Sync (Pull 후 Push)"), self.do_sync)
         self._act(m_remote, tr("강제 Push(--force-with-lease)…"), self.do_force_push)
         self._act(m_remote, tr("태그 모두 Push"), self._push_tags)
+        m_remote.addSeparator()
+        self._act(m_remote, tr("마지막 Pull 취소…"), self._undo_pull)
+        self._act(m_remote, tr("마지막 Push 취소…"), lambda: self._undo_push())
+        m_remote.addSeparator()
         self._act(m_remote, tr("원격 브랜치 삭제…"), self._delete_remote_branch)
         m_remote.addSeparator()
         self._act(m_remote, tr("원격 관리…"), self._manage_remotes)
@@ -516,11 +520,13 @@ class MainWindow(QMainWindow):
             ("Pull (merge)", lambda: self.do_pull("merge")),
             ("Pull (rebase)", lambda: self.do_pull("rebase")),
             ("Pull (fast-forward only)", lambda: self.do_pull("ff")),
-            (tr("Fetch 만"), self.do_fetch)])
+            (tr("Fetch 만"), self.do_fetch),
+            (tr("마지막 Pull 취소…"), self._undo_pull)])
         self._act(tb, "Sync", self.do_sync, icon="sync")
         self._act(tb, "Push", self.do_push, icon="push", menu=[
             ("Push", self.do_push),
-            (tr("강제 Push(--force-with-lease)…"), self.do_force_push)])
+            (tr("강제 Push(--force-with-lease)…"), self.do_force_push),
+            (tr("마지막 Push 취소…"), lambda: self._undo_push())])
         tb.addSeparator()
         self._act(tb, tr("스테이지"), self.stage_selected, icon="stage")
         self._act(tb, tr("언스테이지"), self.unstage_selected, icon="unstage")
@@ -1932,12 +1938,12 @@ class MainWindow(QMainWindow):
         self._do(lambda: self.client.operation_abort(self._current_op))
 
     # ------------------------------------------------------------ network
-    def _async(self, fn, label, on_ok=None):
+    def _async(self, fn, label, on_ok=None, on_cancel=None):
         """fn(on_progress=...) 을 백그라운드로 돌리며 진행 상황 창을 띄운다.
-        on_ok: 성공했을 때 UI 스레드에서 이어서 할 일(예: 클론한 저장소 열기)."""
+        on_ok: 성공했을 때 UI 스레드에서 이어서 할 일(예: 클론한 저장소 열기). on_cancel: 취소됐을 때 이어서 할 일."""
         self.status_label.setText(f"{label}…")
         # 모달: 작업 중에 저장소 바꾸기·체크아웃·되돌리기·종료가 끼어들지 못하게
-        # 취소: 받기·보내기만 끊는다. Pull 의 합치기는 시작되면 끝까지 간다(gitclient.pull).
+        # 취소: 받기·보내기는 바로 끊는다. Pull 의 합치기는 끝난 뒤 전 상태로 되돌린다(gitclient.pull).
         GitClient.reset_cancel()
         dlg = ProgressDialog(self, label, modal=True, cancelable=True)
         dlg.canceled.connect(lambda: threading.Thread(target=GitClient.cancel_streaming, daemon=True).start())
@@ -1950,6 +1956,8 @@ class MainWindow(QMainWindow):
             self._async_done(ok, msg, label)
             if ok and on_ok:
                 on_ok()
+            elif not ok and on_cancel and msg == str(Cancelled()):
+                on_cancel()
 
         run_async(self, fn, on_done=_done, on_progress=dlg.update_line)
 
@@ -2013,12 +2021,14 @@ class MainWindow(QMainWindow):
                     self, "Push", tr(f"정말 Push 하시겠습니까?\n({st.branch} → {remote}/{name})")) != QMessageBox.Yes:
                 return
             self._async(lambda on_progress=None:
-                        self.client.push(set_upstream_branch=name, remote=remote, on_progress=on_progress), "Push")
+                        self.client.push(set_upstream_branch=name, remote=remote, on_progress=on_progress), "Push",
+                        on_cancel=self._after_push_cancel)
         else:
             if QMessageBox.question(
                     self, "Push", tr(f"정말 Push 하시겠습니까?\n({st.branch})")) != QMessageBox.Yes:
                 return
-            self._async(lambda on_progress=None: self.client.push(on_progress=on_progress), "Push")
+            self._async(lambda on_progress=None: self.client.push(on_progress=on_progress), "Push",
+                        on_cancel=self._after_push_cancel)
 
     def do_sync(self):
         """Sync = Pull 후 Push 를 한 번에(백그라운드 한 작업으로)."""
@@ -2043,7 +2053,7 @@ class MainWindow(QMainWindow):
         def run(on_progress=None):
             out = client.pull(mode, on_progress=on_progress)
             return (out or "") + (client.push(on_progress=on_progress) or "")
-        self._async(run, "Sync")
+        self._async(run, "Sync", on_cancel=lambda: self._after_push_cancel(sync=True))
 
     def do_force_push(self):
         if not self.client:
@@ -2063,7 +2073,61 @@ class MainWindow(QMainWindow):
                 + ("\n\n" + tr(f"주의: 원격에만 있는 커밋 {st.behind}개가 사라집니다.") if st.behind else ""),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        self._async(lambda on_progress=None: self.client.push(force=True, on_progress=on_progress), tr("강제 Push"))
+        self._async(lambda on_progress=None: self.client.push(force=True, on_progress=on_progress), tr("강제 Push"),
+                    on_cancel=self._after_push_cancel)
+
+    def _after_push_cancel(self, sync=False):
+        """취소를 눌렀을 때 이미 원격에 올라갔는지 확인한다. 올라갔으면 되돌릴지 묻는다. Sync 면 Pull 한 것도 되돌린다."""
+        client = self.client
+        if not client.undo_info("pending"):     # Sync 의 Pull 단계에서 취소했다(이미 되돌렸다)
+            return
+        landed = []
+
+        def check(on_progress=None):
+            time.sleep(1)       # 끊기 직전에 다 보냈으면 서버가 잠시 뒤에 반영한다
+            landed.append(client.push_landed())
+            return ""
+
+        def undo_pull():
+            if sync and client.undo_info("pull"):
+                self._do(client.undo_pull, tr("마지막 Pull 취소"))
+
+        def checked():
+            if not landed[0]:
+                undo_pull()
+                self.statusBar().showMessage(tr("취소했습니다. 원격은 바뀌지 않았습니다."), 5000)
+            else:
+                self._undo_push(tr("취소하기 전에 이미 원격에 올라갔습니다.") + "\n", on_ok=undo_pull)
+        self._async(check, tr("원격에 올라갔는지 확인 중"), on_ok=checked)
+
+    def _undo_push(self, why="", on_ok=None):
+        rec = self.client and self.client.undo_info("push")
+        title = tr("마지막 Push 취소")
+        if not rec:
+            QMessageBox.information(self, title, tr("취소할 Push 가 없습니다. 앱을 켠 뒤 이 저장소에서 마지막으로 한 Push 만 취소할 수 있습니다."))
+            return
+        name = rec["remote"] + "/" + rec["ref"].replace("refs/heads/", "", 1)
+        what = tr(f"원격 '{name}' 을(를) Push 전({rec['before'][:9]})으로 되돌립니다.") if rec["before"] else \
+            tr(f"Push 로 새로 만든 원격 브랜치 '{name}' 을(를) 지웁니다.")
+        if QMessageBox.warning(
+                self, title, (why or "") + what + "\n" + tr("내 커밋은 로컬에 그대로 남습니다.\n"
+                "그 사이 받아 간 사람이 있으면 그 사람의 기록과 어긋납니다. 계속할까요?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        client = self.client
+        self._async(lambda on_progress=None: client.undo_push(on_progress=on_progress), title, on_ok=on_ok)
+
+    def _undo_pull(self):
+        rec = self.client and self.client.undo_info("pull")
+        title = tr("마지막 Pull 취소")
+        if not rec:
+            QMessageBox.information(self, title, tr("취소할 Pull 이 없습니다. 앱을 켠 뒤 이 저장소에서 마지막으로 한 Pull 만 취소할 수 있습니다."))
+            return
+        if QMessageBox.question(
+                self, title, tr(f"'{rec['branch'].replace('refs/heads/', '', 1)}' 브랜치를 Pull 전({rec['before'][:9]})으로 되돌립니다.\n"
+                "커밋하지 않은 변경은 그대로 남습니다. 계속할까요?"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self._do(self.client.undo_pull, title)
 
     def _manage_remotes(self):
         if not self.client:
