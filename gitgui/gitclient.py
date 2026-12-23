@@ -38,7 +38,6 @@ class GitError(RuntimeError):
     """git 명령이 0이 아닌 종료코드를 냈을 때."""
 
     def __init__(self, args, returncode, stdout, stderr):
-        self.args = args
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
@@ -354,22 +353,28 @@ class GitClient:
         순회하면 된다. stderr 를 stdout 에 합쳐서 한 스트림만 읽는다.
         """
         cmd = ["git", "-c", "core.quotepath=false", "-c", "color.ui=false", *args]
-        proc = subprocess.Popen(
-            cmd, cwd=self.workdir,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            encoding="utf-8", errors="replace",
-            creationflags=_NO_WINDOW, env=_git_env(),
-        )
-        lines = []
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n")
-            if not line:
-                continue
-            lines.append(line)
-            if on_progress:
-                on_progress(line)
-        proc.wait()
-        out = "\n".join(lines)
+        GitClient.last_command = "git " + " ".join(args)[:100]
+
+        def run():
+            proc = subprocess.Popen(
+                cmd, cwd=self.workdir,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                encoding="utf-8", errors="replace",
+                creationflags=_NO_WINDOW, env=_git_env(),
+            )
+            lines = []
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                lines.append(line)
+                if on_progress:
+                    on_progress(line)
+            proc.wait()
+            return proc, "\n".join(lines)
+        proc, out = run()
+        if proc.returncode != 0 and self._trust_if_refused(out):
+            proc, out = run()
         if check and proc.returncode != 0:
             raise GitError(list(args), proc.returncode, out, "")
         return out
@@ -441,7 +446,7 @@ class GitClient:
     def clone(url: str, dest: str, on_progress=None) -> str:
         parent = os.path.dirname(os.path.abspath(dest)) or "."
         os.makedirs(parent, exist_ok=True)
-        return GitClient(parent)._run_streaming("clone", "--progress", url, os.path.abspath(dest),
+        return GitClient(parent)._run_streaming("clone", "--progress", "--", url, os.path.abspath(dest),
                                                  on_progress=on_progress)
 
     @staticmethod
@@ -779,6 +784,11 @@ class GitClient:
                 return tr(f"(디렉터리 전체가 추적되지 않음: {path}\n" \
                       "폴더 자체는 diff 로 보여줄 수 없습니다. 하위 파일을 개별적으로 커밋하거나 .gitignore 를 확인하세요.)")
             try:
+                with open(full, "rb") as f:
+                    head = f.read(8000)
+                binary = b"\0" in head and not head.startswith((b"\xff\xfe", b"\xfe\xff"))
+                if binary or os.path.getsize(full) > 5_000_000:
+                    return tr(f"(바이너리이거나 5MB 가 넘어 내용을 보여주지 않습니다: {path})")
                 if enc:
                     with open(full, "rb") as f:
                         body = f.read().decode(enc, "replace")
@@ -1078,7 +1088,9 @@ class GitClient:
         try:
             return self._run(*args)
         except GitError as e:
-            if amend and "empty" in str(e):     # 수정한 결과가 직전 커밋의 부모와 같아 빈 커밋이 된다
+            # 수정한 결과가 직전 커밋의 부모와 같아 빈 커밋이 되는지는 상태로 본다(git 의 오류 문장은 번역될 수 있다)
+            if amend and self._run("rev-parse", "-q", "--verify", "HEAD^", check=False).strip() \
+                    and not self._run("diff", "--cached", "--name-only", "HEAD^", check=False).strip():
                 raise GitError(args, 1, "", tr("수정한 결과가 이전 커밋과 같아 빈 커밋이 됩니다. 스테이지한 변경을 확인하세요.")) from None
             raise
 
@@ -1126,10 +1138,13 @@ class GitClient:
 
     def commit_paths(self, message: str, paths) -> str:
         """지정한 파일만 커밋한다(스테이지에 올린 다른 파일은 그대로 남김). 추적 안 하는 새 파일·삭제도 포함."""
+        # 파일 지정 커밋은 나눠 부를 수 없다. 윈도우 명령줄 한계(약 32000자)를 넘으면 git 을 부르기 전에 알린다.
+        if os.name == "nt" and sum(len(p) + 3 for p in paths) > 30000:
+            raise GitError(["commit"], 1, "", tr("고른 파일이 너무 많습니다. 스테이지에 올린 뒤 커밋 버튼으로 커밋하세요."))
         # 삭제가 이미 스테이지된 파일은 add 할 대상이 없어 git 이 거부하므로 뺀다
         self.stage([p for p in paths if os.path.lexists(os.path.join(self.workdir, p))
                     or self._on_paths(["ls-files"], [p]).strip()])
-        if not self._run("--literal-pathspecs", "status", "--porcelain", "--", *paths, check=False).strip():
+        if not self._on_paths(["status", "--porcelain"], paths, check=False).strip():
             raise GitError(["commit"], 1, "", tr("고른 파일에 커밋할 변경이 없습니다."))
         return self._run("--literal-pathspecs", "commit", "--only", "-m", message, "--", *paths)
 
@@ -1391,10 +1406,17 @@ class GitClient:
     def pull(self, mode="", on_progress=None):
         """mode: "rebase" / "merge" / "ff". 비우면 git 설정을 따른다."""
         # 커밋하지 않은 변경은 잠시 보관했다가 pull 뒤에 되돌린다(없으면 pull.rebase 설정에서 pull 이 거부된다)
-        args = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true", "pull", "--progress"]
-        args += self.PULL_MODES.get(mode, [])
-        self._run_streaming("fetch", "--progress", on_progress=on_progress)
+        config = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true"]
+        args = [*config, "pull", "--progress", *self.PULL_MODES.get(mode, [])]
+        # --prune: 원격에서 지운 브랜치를 낡은 기록으로 "이미 최신" 이라 하지 않게
+        self._run_streaming("fetch", "--prune", "--progress", on_progress=on_progress)
         self._refuse_overwriting("@{upstream}", args)
+        if mode in self.PULL_MODES:     # 방금 받았으므로 다시 받지 않는다(검사한 것과 합치는 것이 같아진다)
+            if not self._run("rev-parse", "-q", "--verify", "@{upstream}", check=False).strip():
+                raise GitError(args, 1, "", tr("받아올 업스트림 브랜치가 없습니다. 원격에서 지웠거나 정해지지 않았습니다."))
+            # 인자 없는 rebase 는 pull 처럼 업스트림과 fork-point 를 쓴다
+            args = [*config, "rebase"] if mode == "rebase" else \
+                [*config, "merge", "--progress", *self.PULL_MODES[mode][1:], "@{upstream}"]
         out = self._run_streaming(*args, on_progress=on_progress)
         self._after_autostash(args)
         return out

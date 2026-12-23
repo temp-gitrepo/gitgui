@@ -532,6 +532,7 @@ class SideBySideDiffView(QWidget):
     @staticmethod
     def _paint_rows(pane, start, used, total, color):
         cur = QTextCursor(pane.document())
+        cur.beginEditBlock()    # 줄마다 다시 배치하지 않게 한 묶음으로 칠한다
         for i in range(total):
             block = pane.document().findBlockByNumber(start + i)
             if not block.isValid():
@@ -540,6 +541,7 @@ class SideBySideDiffView(QWidget):
             bf.setBackground(QColor(color if i < used else theme.c("diff_filler")))
             cur.setPosition(block.position())
             cur.setBlockFormat(bf)
+        cur.endEditBlock()
 
     @staticmethod
     def _fill(pane, lines, fmts):
@@ -547,6 +549,7 @@ class SideBySideDiffView(QWidget):
         cur = pane.textCursor()
         block = pane.document().firstBlock()
         i = 0
+        cur.beginEditBlock()
         while block.isValid():
             fmt = fmts[i] if i < len(fmts) else None
             if isinstance(fmt, list):
@@ -564,6 +567,7 @@ class SideBySideDiffView(QWidget):
                 cur.setCharFormat(fmt)
             block = block.next()
             i += 1
+        cur.endEditBlock()
 
     @staticmethod
     def _split(text):

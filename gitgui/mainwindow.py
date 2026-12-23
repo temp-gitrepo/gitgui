@@ -51,6 +51,8 @@ class MainWindow(QMainWindow):
         self._current_commit: str | None = None   # 우측 파일 패널이 보여주는 커밋 해시
         self._wt_diff = None   # 아래 패널에 보이는 작업 트리 파일 (목록, 경로)
         self._shown_stashes: dict = {}   # 화면에 보인 stash 번호 -> 커밋 해시
+        self._stashes = (None, [])       # (저장소, 새로고침 때 읽은 stash 목록) — 펼침 메뉴가 git 을 부르지 않게
+        self._diff_request = 0           # 작업 트리 diff 요청 번호(늦게 끝난 앞 요청을 버린다)
         self._current_op: str = ""   # 진행 중인 merge/rebase/cherry-pick ("" 면 없음)
 
         self._apply_theme(self.settings.value("theme", "light"))
@@ -538,7 +540,7 @@ class MainWindow(QMainWindow):
         if menu is not None:
             m = QMenu(self)
             for label, fn in menu:
-                m.addAction(label, fn)
+                m.addAction(label, lambda _checked=False, f=fn: self._repo_gone() or f())
             act.setMenu(m)
         target.addAction(act)
         if menu is not None and isinstance(target, QToolBar):
@@ -549,8 +551,7 @@ class MainWindow(QMainWindow):
     def _fill_stash_menu(self):
         m = self.apply_stash_act.menu()
         m.clear()
-        stashes = self.client.stashes() if self.client else []
-        self._shown_stashes = self.client.stash_ids() if stashes else {}
+        stashes = self._stashes[1] if self.client and self._stashes[0] is self.client else []
         if not stashes:
             m.addAction(tr("(스태시 없음)")).setEnabled(False)
         for ref, msg in stashes:
@@ -561,8 +562,11 @@ class MainWindow(QMainWindow):
     def apply_latest_stash(self):
         if not self.client:
             return
-        stashes = self.client.stashes()
-        self._shown_stashes = self.client.stash_ids()
+        client = self.client
+        ok, res = run_blocking(self, lambda: (client.stashes(), client.stash_ids()), tr("스태시 읽는 중"))
+        if not ok or client is not self.client:
+            return
+        stashes, self._shown_stashes = res
         if not stashes:
             self.statusBar().showMessage(tr("적용할 스태시가 없습니다"), 3000)
             return
@@ -1278,6 +1282,7 @@ class MainWindow(QMainWindow):
         self.log_view.graph_min = self.log_model.graph_width * GraphDelegate.COL_W + 300
         self.log_view.fit_message_column()
         self._shown_stashes = data["stash_ids"]
+        self._stashes = (self.client, stashes)
         self._populate_tree(refs, stashes, data["submodules"], data["worktrees"])
         if commits:
             # 현재 위치(HEAD, 변경이 있으면 맨 위 '작업 트리' 행)를 골라 첫 줄에 오게 한다.
@@ -1689,14 +1694,20 @@ class MainWindow(QMainWindow):
         if not fc:
             return
         staged = view is self.staged_view
-        try:
-            text = self.client.diff(fc.path, staged=staged, conflicted=fc.conflicted)
-        except GitError as e:
-            text = str(e)
+        client = self.client
+        self._diff_request += 1
+        request = self._diff_request
+        def read():
+            text = client.diff(fc.path, staged=staged, conflicted=fc.conflicted)
+            return text, None if fc.conflicted else self._encoding_info(client, fc.path, staged=staged,
+                                                                        orig_path=fc.orig_path)
+        ok, res = run_blocking(self, read, tr("변경 내용 읽는 중"))
+        if request != self._diff_request or client is not self.client:    # 그사이 다른 파일·저장소를 골랐다
+            return
+        text, info = res if ok else (res, None)
         self.diff_panel.show_text(text, path=None if fc.conflicted else fc.path, staged=staged)
         self._wt_diff = (view, fc.path)     # 새로고침 뒤에 같은 파일을 다시 보여 준다
-        if not fc.conflicted:
-            self._note_encoding(fc.path, lambda: self._show_wt_diff(view), staged=staged, orig_path=fc.orig_path)
+        self._note_encoding(fc.path, lambda: self._show_wt_diff(view), info)
 
     def _hunk_action(self, action: str, path: str, patch: str):
         if not self.client:
@@ -1705,15 +1716,12 @@ class MainWindow(QMainWindow):
                 self, tr("헝크 되돌리기"),
                 tr(f"'{path}'의 선택한 헝크 변경을 버립니다. 계속할까요?")) != QMessageBox.Yes:
             return
-        try:
-            if action == "stage":
-                self.client.apply_patch(patch, cached=True)
-            elif action == "unstage":
-                self.client.apply_patch(patch, cached=True, reverse=True)
-            elif action == "discard":
-                self.client.apply_patch(patch, reverse=True)
-        except GitError as e:
-            QMessageBox.critical(self, tr("헝크 적용 실패"), str(e))
+        client = self.client
+        flags = {"stage": {"cached": True}, "unstage": {"cached": True, "reverse": True},
+                 "discard": {"reverse": True}}[action]
+        ok, msg = run_blocking(self, lambda: client.apply_patch(patch, **flags), tr("헝크 적용 중"))
+        if not ok:
+            QMessageBox.critical(self, tr("헝크 적용 실패"), msg)
         self.refresh()
 
     def _file_menu(self, view, pos):
@@ -2210,9 +2218,10 @@ class MainWindow(QMainWindow):
 
         try:
             self.client.delete_branch(name)
-        except GitError:
+        except GitError as e:    # 머지 안 됨 말고도 다른 워크트리에서 사용 중 같은 이유가 있다
             if QMessageBox.question(self, tr("강제 삭제"),
-                                    tr("머지되지 않은 브랜치입니다. 강제 삭제(-D)할까요?")) != QMessageBox.Yes:
+                                    str(e) + "\n\n" + tr("브랜치를 지우지 못했습니다(머지되지 않았을 수 있습니다). 강제 삭제(-D)할까요?"),
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self.refresh()
                 return    # 로컬을 안 지웠으면 원격도 건드리지 않음
             if not self._do(lambda: self.client.delete_branch(name, force=True)):
@@ -2555,21 +2564,34 @@ class MainWindow(QMainWindow):
         fc = view.model().item_at(rows[0])
         if not fc:
             return
-        try:
-            text = self.client.commit_file_diff(self._current_commit, fc.path)
-        except GitError as e:
-            text = str(e)
+        client, commit = self.client, self._current_commit
+        self._diff_request += 1
+        request = self._diff_request
+
+        def read():
+            return (client.commit_file_diff(commit, fc.path),
+                    self._encoding_info(client, fc.path, commit=commit, orig_path=fc.orig_path))
+        ok, res = run_blocking(self, read, tr("변경 내용 읽는 중"))
+        if request != self._diff_request or client is not self.client:
+            return
+        text, info = res if ok else (res, None)
         self._wt_diff = None
         self.diff_panel.show_text(text)
-        self._note_encoding(fc.path, lambda: self._show_commit_file_diff(view), commit=self._current_commit, orig_path=fc.orig_path)
+        self._note_encoding(fc.path, lambda: self._show_commit_file_diff(view), info)
 
-    def _note_encoding(self, path, reshow, staged=False, commit=None, orig_path=None):
-        """파일의 글자가 깨질 것 같으면 비교 화면에 알리고 인코딩을 추천한다."""
-        chosen = self.client.encoding_override.get(path)
+    @staticmethod
+    def _encoding_info(client, path, **kw):
+        """백그라운드에서 부른다. 파일을 읽지 못하면 None."""
         try:
-            info = self.client.encoding_info(path, staged=staged, commit=commit, orig_path=orig_path)
+            return client.encoding_info(path, **kw)
         except OSError:
+            return None
+
+    def _note_encoding(self, path, reshow, info):
+        """파일의 글자가 깨질 것 같으면 비교 화면에 알리고 인코딩을 추천한다."""
+        if not info:
             return
+        chosen = self.client.encoding_override.get(path)
         old, new = info["old"], info["new"]
         changed = bool(old and new and old != new)
         if not (info["garbled"] or changed or chosen):
