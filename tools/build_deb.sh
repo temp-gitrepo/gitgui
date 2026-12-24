@@ -16,7 +16,8 @@ if [ "$1" != "--inside" ]; then
     ROOT="${GITGUI_DEB_ROOT:-/var/tmp/gitgui-deb}/focal"
     MIRROR="${GITGUI_MIRROR:-http://archive.ubuntu.com/ubuntu}"
     command -v debootstrap >/dev/null || { apt-get update; apt-get install -y debootstrap; }
-    [ -x "$ROOT/usr/bin/apt-get" ] || debootstrap --variant=minbase focal "$ROOT" "$MIRROR"
+    # 받다가 끊기면 debootstrap 폴더가 남는다. 다시 받는다
+    { [ -x "$ROOT/usr/bin/apt-get" ] && [ ! -d "$ROOT/debootstrap" ]; } || debootstrap --variant=minbase focal "$ROOT" "$MIRROR"
     printf 'deb %s focal main universe\ndeb %s focal-updates main universe\ndeb %s focal-security main universe\n' \
         "$MIRROR" "$MIRROR" "$MIRROR" > "$ROOT/etc/apt/sources.list"
     cp /etc/resolv.conf "$ROOT/etc/resolv.conf"

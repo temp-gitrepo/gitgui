@@ -256,6 +256,8 @@ QLineEdit, QPlainTextEdit, QTextEdit, QTextBrowser, QComboBox, QSpinBox {
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus {
     border-color: %(accent)s; }
 QComboBox::drop-down { border: 0; width: 22px; }
+/* 고를 항목이나 설명이 길면(긴 커밋 제목·경로) 창이 화면보다 넓어져 확인 버튼을 못 누른다 */
+QInputDialog QComboBox, QInputDialog QLabel { max-width: 900px; }
 
 QListWidget, QTreeWidget, QTableView, QTableWidget {
     background: %(surface)s; alternate-background-color: %(surface_alt)s; color: %(text)s;

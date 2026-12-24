@@ -880,8 +880,10 @@ def _diff_files(text: str) -> list:
     files = []
     for line in text.split("\n"):
         if line.startswith("diff --git "):
-            # "diff --git a/X b/Y" — 이후 경로(b/ 쪽)를 쓴다
-            path = line.split(" b/", 1)[-1] if " b/" in line else line[11:]
+            # "diff --git a/X b/Y" — 이후 경로(b/ 쪽)를 쓴다. X 와 Y 가 같으면 반으로 나눈다(경로에 " b/" 가 들어 있어도 맞다)
+            pair = line[11:]
+            half = pair[len(pair) // 2 + 3:]
+            path = half if pair == f"a/{half} b/{half}" else pair.split(" b/", 1)[-1]
             files.append([path, "modified"])
         elif not files:
             continue
@@ -999,6 +1001,15 @@ class TextDialog(QDialog):
         copy = QPushButton(tr("전체 복사"))
         copy.clicked.connect(lambda: QApplication.clipboard().setText(text))
         lay.addWidget(copy, 0, Qt.AlignRight)
+
+
+def show_message(parent, title: str, text: str, kind: str = "critical"):
+    """알림 창. 긴 글(훅의 검사 결과, 덮어쓰게 될 파일 목록 등)은 스크롤되는 창에 띄운다. 알림 창은 글만큼 커져서
+    화면을 넘으면 버튼을 못 누른다."""
+    if text.count("\n") > 25:
+        TextDialog(parent, title, text).exec()
+    else:
+        getattr(QMessageBox, kind)(parent, title, text)
 
 
 class ProgressDialog(QDialog):
@@ -1561,6 +1572,7 @@ class RemoteManagerDialog(QDialog):
         self._reload()
 
     def _reload(self):
+        picked = max(0, self.table.currentRow())
         self.table.setRowCount(0)
         for name in self.client.remotes():
             try:
@@ -1571,6 +1583,7 @@ class RemoteManagerDialog(QDialog):
             self.table.insertRow(row)
             self.table.setItem(row, 0, QTableWidgetItem(name))
             self.table.setItem(row, 1, QTableWidgetItem(url))
+        self.table.selectRow(min(picked, self.table.rowCount() - 1))    # 고른 것이 없으면 삭제·이름 변경 단추를 눌러도 반응이 없다
 
     def _selected_name(self):
         row = self.table.currentRow()
@@ -1580,7 +1593,7 @@ class RemoteManagerDialog(QDialog):
         from .workers import run_blocking
         ok, err = run_blocking(self, fn, tr("원격 관리"))    # 브랜치가 많으면 이름 변경·삭제가 오래 걸린다
         if not ok:
-            QMessageBox.critical(self, tr("git 오류"), err)
+            show_message(self, tr("git 오류"), err)
         self._reload()
 
     def _add(self):

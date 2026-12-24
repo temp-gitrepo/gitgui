@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import codecs
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -37,7 +38,8 @@ for _opt in ("core.quotepath=false", "color.ui=false", "color.diff=false", "log.
              # 옛 안내대로 cp949 로 둔 PC 에서는 메시지가 깨져 읽히고, 그대로 수정(amend)하면 깨진 글이 저장된다
              "i18n.logOutputEncoding=UTF-8", "i18n.commitEncoding=UTF-8",
              "log.showRoot=true", "log.diffMerges=separate",        # 첫 커밋·머지 커밋의 변경이 빈 칸으로 나온다
-             "status.renames=true", "diff.renames=true"):           # copies 면 복사본을 내릴 때 원본까지 내려간다
+             "status.renames=true", "diff.renames=true",            # copies 면 복사본을 내릴 때 원본까지 내려간다
+             "commit.cleanup=whitespace"):    # strip 이면 "#1234 수정" 처럼 # 로 시작하는 줄이 커밋·체리픽·리베이스에서 지워진다
     _GIT += ["-c", _opt]
 _DIFF_OPTS = ["--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
 
@@ -85,10 +87,93 @@ class FileChange:
         return code if code in ("M", "A", "D", "R", "C", "T", "?", "!") else "M"
 
 
+def _with_hint(err: str) -> str:
+    """git 의 영어 오류만으로는 할 일을 알기 어려운 것은 앞에 적는다(번역된 git 이면 원문만 보인다)."""
+    hints = (
+        (r"terminal prompts disabled|could not read (Username|Password)",
+         tr("원격 저장소에 로그인이 필요합니다. 터미널에서 한 번 로그인해 자격 증명을 저장한 뒤 다시 하세요.")),
+        (r"Host key verification failed",
+         tr("처음 접속하는 SSH 서버입니다. 터미널에서 ssh 로 한 번 접속해 서버를 확인한 뒤 다시 하세요.")),
+        (r"Permission denied \(",
+         tr("SSH 로그인이 거부됐습니다. 키가 서버에 등록됐는지 확인하세요. 키에 암호가 있으면 ssh-agent 에 키를 먼저 넣으세요(ssh-add).")),
+        (r"Authentication failed",
+         tr("로그인에 실패했습니다. 아이디와 암호(또는 토큰)를 확인하세요. 저장된 자격 증명이 옛것이면 지우고 다시 로그인하세요.")),
+        (r"ould not resolve host",
+         tr("서버 주소를 찾지 못했습니다. 네트워크 연결과 원격 주소를 확인하세요.")),
+        (r"Failed to connect to|Connection timed out|Connection refused",
+         tr("서버에 연결하지 못했습니다. 네트워크 연결과 프록시 설정을 확인하세요.")),
+        (r"SSL certificate problem|certificate verification failed",
+         tr("서버의 인증서를 확인하지 못했습니다. 사내 서버이면 회사 인증서를 git 설정 http.sslCAInfo 에 등록하세요.")),
+        (r"does not appear to be a git repository|repository '.*' (not found|does not exist)|Repository not found",
+         tr("그 주소에 저장소가 없거나 볼 권한이 없습니다. 주소를 확인하세요. 등록한 원격의 주소는 원격 메뉴의 '원격 관리…'에 있습니다.")),
+        (r"\[rejected\].*\((fetch first|non-fast-forward)\)",
+         tr("원격에 아직 받지 않은 커밋이 있어 Push 가 거부됐습니다. Pull 을 먼저 하거나 Sync 를 쓰세요.")),
+        (r"\[rejected\].*\(stale info\)",
+         tr("마지막 Fetch 뒤에 원격 브랜치가 바뀌어 강제 Push 를 하지 않았습니다. Fetch 로 바뀐 내용을 확인한 뒤 다시 하세요.")),
+        (r"\[rejected\].*\((already exists|would clobber existing tag)\)",
+         tr("로컬과 원격에 이름이 같고 가리키는 커밋이 다른 태그가 있습니다. 한쪽 태그를 지우고 다시 하세요.")),
+        (r"deleting the current branch is denied|refusing to delete the current branch",
+         tr("원격 저장소의 기본 브랜치라 지울 수 없습니다. 서버에서 기본 브랜치를 바꾼 뒤 다시 하세요.")),
+        (r"refusing to update checked out branch",
+         tr("원격이 작업 폴더가 있는 저장소이고 그 브랜치를 쓰고 있어 Push 할 수 없습니다. 다른 이름의 브랜치로 Push 하거나 bare 저장소를 쓰세요.")),
+        (r"\[remote rejected\]",
+         tr("서버가 거부했습니다. 보호된 브랜치이거나 서버의 규칙에 맞지 않는 커밋입니다. 자세한 까닭은 아래 remote: 줄에 있습니다.")),
+        (r"tell me who you are|empty ident name|auto-detect email address",
+         tr("작성자 이름과 이메일이 정해지지 않았습니다. 저장소 메뉴의 '저장소 설정…'에 넣고 다시 하세요. "
+            "모든 저장소에 쓰려면 'Git 설정 파일 편집'의 전역 설정에 적으세요.")),
+        (r"index\.lock'",
+         tr("다른 git 작업이 이 저장소를 쓰고 있습니다. 쓰는 작업이 없으면 중간에 끊긴 작업이 남긴 잠금 파일입니다. "
+            "그때는 아래의 index.lock 파일을 지우고 다시 하세요.")),
+        (r"needs merge|: unmerged \(|resolve your current index|middle of a merge|unmerged files|not concluded your|"
+         r"already a rebase-\w+ directory|is being rebased|is already in progress",
+         tr("해결하지 않은 충돌이나 끝내지 않은 작업이 있습니다. '충돌 해결…'로 처리한 뒤 '계속'을 누르거나 '중단'을 누르고 다시 하세요.")),
+        (r"nothing( yet)? to amend|object name:? '?HEAD|resolve 'HEAD'|argument 'HEAD|does not have any commits yet",
+         tr("아직 커밋이 없습니다. 첫 커밋을 한 뒤에 다시 하세요.")),
+        (r"nothing (added )?to commit|no changes added to commit",
+         tr("커밋할 변경이 없습니다. 파일을 스테이지에 올린 뒤 다시 하세요.")),
+        (r"index file (smaller than expected|corrupt)|bad index file|bad signature 0x",
+         tr("스테이지 기록 파일(.git/index)이 깨졌습니다. 터미널에서 그 파일을 지운 뒤 git reset 을 하세요. 작업 파일은 그대로 남습니다.")),
+        (r"(external|clean|smudge) filter '?.* failed|'git-lfs' was not found",
+         tr("이 저장소가 파일을 바꿀 때 쓰는 프로그램(보통 Git LFS)이 없거나 실패했습니다. git-lfs 를 설치한 뒤 다시 하세요.")),
+        (r"has no upstream information", tr("업스트림이 정해지지 않은 브랜치입니다.")),
+        (r"[Nn]ot a valid object name|not something we can merge|unknown revision|invalid reference|(branch|tag) '.*' not found",
+         tr("그런 브랜치·태그·커밋이 없습니다. 이름을 확인하고 새로고침(F5)한 뒤 다시 하세요.")),
+        (r"pathspec '.*' did not match any file",
+         tr("파일이 그 사이에 없어졌거나 이름이 바뀌었습니다. 새로고침(F5)한 뒤 다시 하세요.")),
+        (r"already exists, no checkout",
+         tr("보관한 새 파일과 이름이 같은 파일이 이미 있어 되돌리지 못했습니다. 그 파일을 옮기거나 지운 뒤 다시 하세요.")),
+        (r"^fatal: (CR)?LF would be replaced by",
+         tr("줄 끝(LF·CRLF)이 섞였거나 바뀌는 파일이라 git 설정 core.safecrlf 가 막았습니다. "
+            "줄 끝을 맞추거나 저장소 메뉴의 'Git 설정 파일 편집'에서 core.safecrlf 를 false 나 warn 으로 바꾸세요.")),
+        (r"paths are ignored by one of your",
+         tr("무시 목록(.gitignore)에 있는 파일이라 올릴 수 없습니다. 올리려면 .gitignore 에서 그 줄을 지우세요.")),
+        (r"repo URL: '.*' must be absolute",
+         tr("서브모듈 주소는 전체 주소(https://…, 서버:경로)이거나 ./ 또는 ../ 로 시작해야 합니다.")),
+        (r"overwritten by",
+         tr("커밋하지 않은 변경이나 새 파일을 덮어쓰게 되어 하지 않았습니다. 커밋하거나 스태시에 보관한 뒤 다시 하세요.")),
+        (r"refusing to merge unrelated histories",
+         tr("공통된 커밋이 하나도 없는 두 이력이라 합치지 않았습니다. 그래도 합치려면 터미널에서 "
+            "git merge --allow-unrelated-histories 를 쓰세요.")),
+        (r"ot possible to fast-forward",
+         tr("두 브랜치가 갈라져 있어 빨리 감기로 합칠 수 없습니다. 머지나 리베이스를 쓰세요.")),
+        (r"checked out at|already used by worktree",
+         tr("이 작업 폴더나 다른 워크트리에서 쓰고 있는 브랜치라 할 수 없습니다.")),
+        (r"not a valid (branch|tag) name|unable to create directory for .git/refs",
+         tr("이름에 쓸 수 없는 글자가 있습니다. 빈칸 ~ ^ : ? * [ \\ 와 연속된 점(..)은 쓸 수 없고, - 로 시작하거나 .lock 으로 끝날 수 없습니다. "
+            "윈도우에서는 < > | \" 도 쓸 수 없습니다. HEAD 라는 이름도 쓸 수 없습니다.")),
+        (r"(branch named|tag) '.*' already exists",
+         tr("같은 이름이 이미 있습니다.")),
+        (r"cannot lock ref .* exists; cannot create",
+         tr("이름이 겹쳐 만들 수 없습니다. 'a' 가 있으면 'a/b' 를 만들 수 없고, 반대도 같습니다.")),
+    )
+    hint = next((h for pattern, h in hints if re.search(pattern, err)), "")
+    return hint + "\n\n" + err.strip() if hint else err
+
+
 def _git_env() -> dict:
     """git 을 부를 때의 환경. 화면 앱에는 편집기를 띄울 터미널이 없으므로 git 이 편집기를 열면 그대로 통과시킨다
     (없으면 cherry-pick·rebase 계속, squash 가 실패하거나 멈춘다)."""
-    env = dict(os.environ, GIT_EDITOR="true")
+    env = dict(os.environ, GIT_EDITOR="true", GIT_MERGE_AUTOEDIT="no")
     if os.name == "nt":     # 콘솔 창이 숨어 있어 아이디·암호를 물으면 끝없이 기다린다(로그인 창을 띄우는 도우미는 그대로 동작)
         env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -102,6 +187,11 @@ def decode_text(data: bytes) -> tuple:
         except UnicodeDecodeError:
             pass
     return data.decode("latin-1"), "latin-1"
+
+
+def message_text(data: bytes) -> str:
+    """git 의 안내·오류 글. 훅이나 서버가 낸 글은 cp949 일 수 있어(한글 윈도우의 스크립트) 줄마다 읽는다."""
+    return "\n".join(decode_text(line)[0] for line in data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"))
 
 
 ENCODINGS = ("utf-8", "cp949", "cp932", "gbk", "latin-1")
@@ -210,8 +300,11 @@ def _remove_readonly(func, path, exc_info):
 
 def _clean_env():
     """git 을 부르는 데 방해가 되는 환경 변수를 지운다."""
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):   # 있으면 모든 폴더가 한 저장소로 읽힌다
-        os.environ.pop(key, None)
+    # 훅이나 git 별칭에서 앱을 띄우면 남아 있다. 모든 폴더가 한 저장소로 읽히거나, 파일을 못 찾거나, diff 모양이 달라진다
+    for key in ("DIR", "WORK_TREE", "INDEX_FILE", "COMMON_DIR", "OBJECT_DIRECTORY", "ALTERNATE_OBJECT_DIRECTORIES",
+                "PREFIX", "NAMESPACE", "QUARANTINE_PATH", "LITERAL_PATHSPECS", "GLOB_PATHSPECS", "NOGLOB_PATHSPECS",
+                "ICASE_PATHSPECS", "DIFF_OPTS", "REFLOG_ACTION"):
+        os.environ.pop("GIT_" + key, None)
     # 리눅스 실행 파일(PyInstaller)은 딸려 온 라이브러리 폴더를 LD_LIBRARY_PATH 에 넣는다.
     # git·ssh 가 그 라이브러리를 잡으면 실패하므로 원래 값으로 돌린다.
     if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
@@ -316,25 +409,31 @@ class GitClient:
         self.encoding_override = {}      # {경로: 사용자가 고른 인코딩}
 
     # ------------------------------------------------------------------ core
-    def _run(self, *args, check=True, stdin_text=None) -> str:
+    def _run(self, *args, check=True, stdin_text=None, env=None) -> str:
         cmd = [*_GIT, *args]
         GitClient.last_command = "git " + " ".join(args)[:100]
+        # 파일 이름 목록(-z). 리눅스에는 utf-8 이 아닌 이름(cp949 한글)도 있어, 바이트를 잃지 않게 읽어야 다시 git 에 넘길 수 있다
+        names = os.name != "nt" and "-z" in args
+
+        def text(data: bytes) -> str:
+            if names:
+                return data.decode("utf-8", "surrogateescape")
+            return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
         def run():
-            return subprocess.run(
-                cmd, cwd=self.workdir, input=stdin_text,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding="utf-8", errors=errors,
-                creationflags=_NO_WINDOW, env=_git_env(),
-            )
-        # 파일 이름 목록(-z). 리눅스에는 utf-8 이 아닌 이름(cp949 한글)도 있어, 바이트를 잃지 않게 읽어야 다시 git 에 넘길 수 있다
-        errors = "surrogateescape" if os.name != "nt" and "-z" in args else "replace"
-        proc = run()
-        if proc.returncode != 0 and self._trust_if_refused(proc.stderr):
-            proc = run()
-        if check and proc.returncode != 0:
-            raise GitError(list(args), proc.returncode, proc.stdout, proc.stderr)
-        return proc.stdout
+            # 오류 출력은 파일로 받는다. 훅이 백그라운드로 띄운 프로그램이 파이프를 물려받으면 그것이 끝날 때까지 기다리게 된다
+            with tempfile.TemporaryFile() as err:
+                proc = subprocess.run(
+                    cmd, cwd=self.workdir, input=None if stdin_text is None else stdin_text.encode("utf-8"),
+                    stdout=subprocess.PIPE, stderr=err, creationflags=_NO_WINDOW, env=env or _git_env())
+                err.seek(0)
+                return proc.returncode, text(proc.stdout), message_text(err.read())
+        code, out, err = run()
+        if code != 0 and self._trust_if_refused(err):
+            code, out, err = run()
+        if check and code != 0:
+            raise GitError(list(args), code, _with_hint(out), _with_hint(err))      # 오류를 표준 출력으로 내는 명령도 있다
+        return out
 
     def _on_paths(self, args, paths, check=True) -> str:
         """파일 이름을 글자 그대로 넘기고(* [ ] : 를 패턴으로 읽지 않게), 명령줄 한계를 넘지 않게 나눠 부른다."""
@@ -384,14 +483,6 @@ class GitClient:
             except UnicodeDecodeError:   # blame 은 작성자(utf-8)와 내용(cp949)이 한 줄에 있어 ") " 에서 나눠 읽는다
                 return ") ".join(decode_text(part)[0] for part in raw.split(b") ", 1))
         return "\n".join(line(raw.rstrip(b"\r")) for raw in proc.stdout.split(b"\n"))
-
-    def run_raw(self, args, stdin_text=None):
-        """UI 에서 임의 명령을 돌리고 (성공여부, 출력) 을 받고 싶을 때."""
-        try:
-            out = self._run(*args, stdin_text=stdin_text)
-            return True, out
-        except GitError as e:
-            return False, f"{e}\n{e.stdout}" if e.stderr.strip() else str(e)   # stderr 가 비면 메시지가 곧 stdout 이다
 
     @staticmethod
     def reset_cancel():
@@ -448,6 +539,8 @@ class GitClient:
         갱신되는데, Popen 을 텍스트 모드(encoding 지정)로 열면 '\\r'/'\\n'/'\\r\\n'
         이 전부 universal newline 으로 '\\n' 하나로 정규화되므로 그냥 줄 단위로
         순회하면 된다. stderr 를 stdout 에 합쳐서 한 스트림만 읽는다.
+        읽기는 따로 도는 스레드가 한다. 훅·ssh(ControlPersist)가 백그라운드로 띄운 프로그램이 파이프를
+        잡고 있으면 git 이 끝나도 읽기가 끝나지 않으므로, git 이 끝나고 조용해지면 그만 기다린다.
         """
         cmd = [*_GIT, *args]
         GitClient.last_command = "git " + " ".join(args)[:100]
@@ -461,16 +554,29 @@ class GitClient:
             proc = subprocess.Popen(
                 cmd, cwd=self.workdir,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                encoding="utf-8", errors="replace",
+                encoding="latin-1",         # 바이트 그대로 받아 줄마다 인코딩을 알아낸다
                 creationflags=_NO_WINDOW, env=env,
             )
             if cancelable:
                 GitClient._stream_proc = proc
                 if GitClient._cancel.is_set():      # 띄우는 사이에 취소를 눌렀다
                     _kill_tree(proc.pid)
-            lines = []
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
+            lines, box = [], queue.Queue()
+
+            def read():
+                for raw_line in proc.stdout:
+                    box.put(decode_text(raw_line.rstrip("\r\n").encode("latin-1"))[0])
+                box.put(None)
+            threading.Thread(target=read, daemon=True).start()
+            while True:
+                try:
+                    line = box.get(timeout=1)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if line is None:
+                    break
                 if not line:
                     continue
                 lines.append(line)
@@ -487,13 +593,9 @@ class GitClient:
         if proc.returncode != 0 and self._trust_if_refused(out):
             proc, out = run()
         if check and proc.returncode != 0:
-            if "terminal prompts disabled" in out:
-                out = tr("원격 저장소에 로그인이 필요합니다. 터미널에서 한 번 로그인해 자격 증명을 저장한 뒤 다시 하세요.") + "\n\n" + out
-            elif "Host key verification failed" in out:
-                out = tr("처음 접속하는 SSH 서버입니다. 터미널에서 ssh 로 한 번 접속해 서버를 확인한 뒤 다시 하세요.") + "\n\n" + out
-            elif "Permission denied (" in out:
-                out = tr("SSH 로그인이 거부됐습니다. 키가 서버에 등록됐는지 확인하세요. 키에 암호가 있으면 ssh-agent 에 키를 먼저 넣으세요(ssh-add).") + "\n\n" + out
-            raise GitError(list(args), proc.returncode, out, "")
+            # 진행률 줄은 수백 줄이라 그대로 두면 오류 창이 화면을 넘고 정작 까닭은 맨 아래에 묻힌다
+            out = re.sub(r"(?m)^.*: +\d+% \(\d+/\d+\).*\n?", "", out)
+            raise GitError(list(args), proc.returncode, _with_hint(out), "")
         return out
 
     # -------------------------------------------------------------- discovery
@@ -639,7 +741,7 @@ class GitClient:
     def worktree_remove(self, path: str, force: bool = False) -> str:
         args = ["worktree", "remove", path]
         if force:
-            args.insert(2, "--force")
+            args[2:2] = ["--force", "--force"]      # 잠근 워크트리는 두 번 써야 지워진다
         return self._run(*args)
 
     def worktree_prune(self) -> str:
@@ -681,6 +783,8 @@ class GitClient:
         return res
 
     def submodule_update(self) -> str:
+        if not os.path.exists(os.path.join(self.workdir, ".gitmodules")):
+            raise GitError(["submodule"], 1, "", tr("이 저장소에는 서브모듈이 없습니다."))
         return self._run_streaming("submodule", "update", "--init", "--recursive", cancelable=False)
 
     def submodule_add(self, url: str, path: str) -> str:
@@ -704,7 +808,7 @@ class GitClient:
             if tok.startswith("# branch.head"):
                 st.branch = tok.split(" ", 2)[2]
             elif tok.startswith("# branch.upstream"):
-                st.upstream = tok.split(" ", 2)[2]
+                st.upstream = re.sub("^remotes/", "", tok.split(" ", 2)[2])     # 같은 이름의 로컬 브랜치가 있으면 붙는다
             elif tok.startswith("# branch.ab"):
                 # "# branch.ab +1 -2"
                 parts = tok.split()
@@ -836,7 +940,7 @@ class GitClient:
                 continue
             result.append(Ref(
                 name=short, full=full, kind=kind, target=oid,
-                upstream=upstream, ahead=ahead, behind=behind,
+                upstream=re.sub("^remotes/", "", upstream), ahead=ahead, behind=behind,
                 is_head=(head == "*"),
             ))
         return result
@@ -897,7 +1001,8 @@ class GitClient:
 
     def _stageable_diff(self, opts: list, enc, *paths) -> str:
         """헝크를 적용할 수 있게 변환(textconv)하지 않은 내용을 보인다. 문서처럼 바이너리면 변환한 글을 보인다."""
-        args = ["--literal-pathspecs", "diff", *opts, *_DIFF_OPTS]
+        # --submodule: diff 설정이면 서브모듈 안쪽 파일의 헝크가 나와 이 저장소에 적용할 수 없다
+        args = ["--literal-pathspecs", "diff", "--submodule=short", *opts, *_DIFF_OPTS]
         text = self._diff_text(*args, "--no-textconv", "--", *paths, encoding=enc)
         if "\nBinary files " in text and "\n@@ " not in text:
             return self._diff_text(*args, "--", *paths, encoding=enc)
@@ -1126,12 +1231,18 @@ class GitClient:
         return self._run("reflog", "--date=iso", f"-n{limit}", check=False)
 
     def blame(self, path: str) -> str:
+        args = ["--literal-pathspecs", "-c", "blame.coloring=none", "blame", "-w", "--date=short", "--", path]
         try:
-            return self._mixed_text("--literal-pathspecs", "blame", "-w", "--date=short", "--", path, check=True)
+            return self._mixed_text(*args, check=True)
         except GitError:
-            if path in self.tracked_files() and self.head_hash():
-                raise
-            return ""       # 추적하지 않는 파일. 화면이 그렇게 안내한다
+            if not (path in self.tracked_files() and self.head_hash()):
+                return ""       # 추적하지 않는 파일. 화면이 그렇게 안내한다
+            skip = self._run("config", "--path", "--get-all", "blame.ignoreRevsFile", check=False).splitlines()
+            gone = [f for f in skip if f and not os.path.exists(os.path.join(self.workdir, f))]
+            if gone:
+                raise GitError(args, 1, "", tr("git 설정 blame.ignoreRevsFile 이 가리키는 파일이 없어 Blame 을 볼 수 없습니다. "
+                                               "그 파일을 만들거나 설정을 지우세요:") + "\n" + "\n".join(gone)) from None
+            raise
 
     def file_log(self, path: str, limit: int = 300) -> str:
         fmt = "%h  %ad  %an : %s"
@@ -1140,7 +1251,26 @@ class GitClient:
 
     # ------------------------------------------------------- staging / commit
     def stage(self, paths):
-        self._on_paths(["add"], paths)
+        paths = list(paths)
+        folders = [p for p in paths if p.endswith("/")]     # 추적하지 않는 폴더. 안에 다른 저장소가 있을 수 있다
+        failed = None
+        try:
+            self._on_paths(["add"], paths)
+        except GitError as e:
+            failed = e
+        listed = self._on_paths(["ls-files", "-s", "-z"], folders).split("\0") if folders else [""]
+        if failed or listed == [""]:        # git 2.24 는 올리지 않고도 성공으로 끝낸다
+            empty = [r for r in self.nested_repos(folders)
+                     if not self._run("-C", r, "rev-parse", "-q", "--verify", "HEAD", check=False).strip()]
+            if empty:
+                raise GitError(["add"], 1, "", tr("커밋이 하나도 없는 다른 git 저장소가 안에 있어 올릴 수 없습니다. 파일을 올리려면 "
+                                                  "그 폴더의 .git 을 지우세요:") + "\n" + "\n".join(empty))
+        if failed:
+            raise failed
+        links = [line.split("\t", 1)[1] for line in listed if line.startswith("160000 ")]
+        if links:
+            self.notice = tr("안에 다른 git 저장소가 있습니다. 그 안의 파일은 올라가지 않고 커밋 번호만 기록됩니다. 파일을 올리려면 "
+                             "언스테이지한 뒤 그 폴더의 .git 을 지우고, 저장소로 두려면 '서브모듈 추가…'를 쓰세요:") + "\n" + "\n".join(links)
 
     def unstage(self, paths):
         paths = list(paths)
@@ -1214,6 +1344,10 @@ class GitClient:
     def tracked_files(self) -> list:
         return [p for p in self._run("ls-files", "-z").split("\0") if p]
 
+    def need_remote(self):
+        if not self.remotes():
+            raise GitError(["remote"], 1, "", tr("등록된 원격 저장소가 없습니다. 원격 메뉴의 '원격 관리…'에서 먼저 추가하세요."))
+
     def set_upstream(self, branch: str, upstream: str) -> str:
         return self._run("branch", f"--set-upstream-to={upstream}", branch)
 
@@ -1224,6 +1358,7 @@ class GitClient:
         return self._run("tag", "-d", name)
 
     def push_tags(self, remote: str = "", on_progress=None) -> str:
+        self.need_remote()
         return self._run_streaming("push", "--progress", remote or self.default_remote(), "--tags",
                                    on_progress=on_progress)
 
@@ -1243,15 +1378,12 @@ class GitClient:
         # 손상 내용은 오류 출력으로도 나온다. 표준 출력만 보면 "문제 없음" 으로 잘못 알린다
         return self._run_streaming("fsck", "--no-progress", check=False, cancelable=False)
 
-    # commit.cleanup=strip 설정이면 "#1234 수정" 처럼 # 로 시작하는 줄을 git 이 주석으로 보고 지운다
-    _AS_TYPED = ["--cleanup=whitespace"]
-
     def commit(self, message: str, amend=False) -> str:
-        args = ["commit", *self._AS_TYPED, "-m", message]
+        args = ["commit", "-F", "-"]        # 메시지는 표준 입력으로. 길면 명령줄 한계를 넘는다
         if amend:
             args.append("--amend")
         try:
-            return self._run(*args)
+            return self._run(*args, stdin_text=message)
         except GitError:
             # 수정한 결과가 직전 커밋의 부모와 같아 빈 커밋이 되는지는 상태로 본다(git 의 오류 문장은 번역될 수 있다)
             if amend and self._run("rev-parse", "-q", "--verify", "HEAD^", check=False).strip() \
@@ -1303,21 +1435,37 @@ class GitClient:
             save_text_file(gi, old + ("" if not old or old.endswith("\n") else "\n") + "\n".join(new) + "\n")
         return new
 
-    def commit_paths(self, message: str, paths) -> str:
-        """지정한 파일만 커밋한다(스테이지에 올린 다른 파일은 그대로 남김). 추적 안 하는 새 파일·삭제도 포함."""
+    def _merging(self) -> bool:
         gd = self._git_dir()
-        if any(os.path.exists(os.path.join(gd, n)) for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD")):   # git 이 거부한다. 스테이지를 건드리기 전에 알린다
+        return any(os.path.exists(os.path.join(gd, n)) for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD"))
+
+    def check_amend(self):
+        """마지막 커밋을 고칠 수 없는 상태면 까닭을 알린다. 화면은 메시지를 묻기 전에 부른다."""
+        if self._merging() or self.unmerged():
+            raise GitError(["commit", "--amend"], 1, "", tr("머지·체리픽이 진행 중이거나 충돌이 남아 있을 때는 마지막 커밋을 고칠 수 없습니다. "
+                                                            "먼저 끝내거나 '중단'을 누르세요."))
+
+    def check_commit_paths(self, paths):
+        """파일을 골라 커밋할 수 없는 상태면 까닭을 알린다. 화면은 메시지를 묻기 전에 부른다."""
+        if self._merging():     # git 이 거부한다. 스테이지를 건드리기 전에 알린다
             raise GitError(["commit"], 1, "", tr("머지·체리픽·리베이스가 진행 중일 때는 파일을 골라 커밋할 수 없습니다. "
                                                  "스테이지에 올린 뒤 위의 '계속'이나 '커밋' 버튼을 쓰세요."))
+        if len({p.lower() for p in paths}) < len(set(paths)) \
+                and self._run("config", "--get", "core.ignoreCase", check=False).strip() == "true":
+            raise GitError(["commit"], 1, "", tr("이름의 대소문자만 바꾼 파일은 골라서 커밋할 수 없습니다. 스테이지에 올린 뒤 커밋 버튼으로 커밋하세요."))
         # 파일 지정 커밋은 나눠 부를 수 없다. 윈도우 명령줄 한계(약 32000자)를 넘으면 git 을 부르기 전에 알린다.
         if os.name == "nt" and sum(len(p) + 3 for p in paths) > 30000:
             raise GitError(["commit"], 1, "", tr("고른 파일이 너무 많습니다. 스테이지에 올린 뒤 커밋 버튼으로 커밋하세요."))
+
+    def commit_paths(self, message: str, paths) -> str:
+        """지정한 파일만 커밋한다(스테이지에 올린 다른 파일은 그대로 남김). 추적 안 하는 새 파일·삭제도 포함."""
+        self.check_commit_paths(paths)
         # 삭제가 이미 스테이지된 파일은 add 할 대상이 없어 git 이 거부하므로 뺀다
         self.stage([p for p in paths if os.path.lexists(os.path.join(self.workdir, p))
                     or self._on_paths(["ls-files"], [p]).strip()])
         if not self._on_paths(["status", "--porcelain"], paths, check=False).strip():
             raise GitError(["commit"], 1, "", tr("고른 파일에 커밋할 변경이 없습니다."))
-        return self._run("--literal-pathspecs", "commit", *self._AS_TYPED, "--only", "-m", message, "--", *paths)
+        return self._run("--literal-pathspecs", "commit", "--only", "-F", "-", "--", *paths, stdin_text=message)
 
     def last_commit_message(self) -> str:
         return self.commit_message("HEAD")
@@ -1329,6 +1477,18 @@ class GitClient:
     # ------------------------------------------------------------ branches
     def unmerged(self) -> list:
         return [p for p in self._run("diff", "--name-only", "-z", "--diff-filter=U", check=False).split("\0") if p]
+
+    def left_markers(self, paths) -> list:
+        """고른 파일 가운데 충돌 표시(<<<<<<<)가 그대로 남은 충돌 파일."""
+        left = []
+        for path in sorted(set(self.unmerged()) & set(paths)):
+            try:
+                with open(os.path.join(self.workdir, path), "rb") as f:
+                    if re.search(rb"^(<{7}|>{7})( |\r?$)", f.read(), re.M):
+                        left.append(path)
+            except OSError:         # 한쪽에서 지운 파일
+                pass
+        return left
 
     def _after_autostash(self, args):
         """자동 보관한 변경을 되돌리다 난 충돌을 확인한다(git 은 이때도 성공으로 끝낸다)."""
@@ -1385,9 +1545,11 @@ class GitClient:
             if self._run("diff", "--name-only", "--diff-filter=U", check=False).strip() \
                     and not self._restore_binary_conflicts():
                 return out
-            raise GitError(["stash", "pop"], 1, "", tr("작업은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 실패했습니다.\n"
-                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에 남아 있습니다.")
-                           + ("" if self.unmerged() else "\n\n" + str(e)))     # 충돌이면 git 의 영어 문장은 군더더기
+            if not self.unmerged():
+                raise GitError(["stash", "pop"], 1, "", tr("작업은 끝났지만 커밋하지 않은 변경을 모두 되돌려 놓지 못했습니다. "
+                               "원래 변경은 stash 목록에 남아 있습니다.") + "\n\n" + str(e))
+            raise GitError(["stash", "pop"], 1, "", tr("작업은 끝났지만 커밋하지 않은 변경을 되돌려 놓다가 충돌이 났습니다.\n"
+                           "충돌 표시가 있는 파일을 고치세요. 원래 변경은 stash 목록에도 남아 있습니다."))
         return out
 
     def checkout(self, name: str):
@@ -1406,7 +1568,9 @@ class GitClient:
         return self._run("branch", "-D" if force else "-d", name)
 
     def rename_branch(self, old: str, new: str):
-        return self._run("branch", "-m", "--", old, new)
+        # 윈도우·맥은 대소문자만 다른 이름을 같은 파일로 봐서 "이미 있다" 고 거부한다. 정말 다른 브랜치가 아니면 -M 으로 바꾼다
+        same = old.lower() == new.lower() and new not in [r.name for r in self.refs() if r.kind == "local"]
+        return self._run("branch", "-M" if same else "-m", "--", old, new)
 
     # ---------------------------------------------------------- integrate
     def _branch_first(self, ref: str) -> str:
@@ -1415,30 +1579,51 @@ class GitClient:
             return bool(self._run("rev-parse", "-q", "--verify", full, check=False).strip())
         return f"refs/heads/{ref}" if has(f"refs/tags/{ref}") and has(f"refs/heads/{ref}") else ref
 
+    def _or_conflict(self, error: GitError, before) -> str:
+        """합치다 충돌로 멈춘 것은 실패가 아니라 이어서 할 일이다. 다른 오류면 그대로 던진다. before: 전부터 있던 충돌."""
+        if before or not self.unmerged():
+            raise error
+        self.notice = tr("충돌이 나서 멈췄습니다. '충돌 해결…'로 처리한 뒤 '계속'을 누르세요. 그만두려면 '중단'을 누르세요.") \
+            if self.current_operation() else tr("충돌이 났습니다. '충돌 해결…'로 처리한 뒤 커밋하세요.")
+        return ""
+
     def merge(self, ref: str, no_ff=False, ff_only=False, no_commit=False, squash=False):
         """no_commit=True: 결과를 작업 트리/스테이지에만 반영하고 커밋은 나중에
         (MERGE_HEAD 가 남아 다음 커밋이 머지 커밋이 된다).
         squash=True: 상대 브랜치 변경 전체를 스테이지에만 올린다(MERGE_HEAD 없음 —
         다음 커밋은 부모 1개짜리 일반 커밋, 브랜치 이력은 이어지지 않음)."""
-        ref = self._branch_first(ref)
-        if squash:
-            return self._run("merge", "--ff", "--squash", ref)     # --ff: merge.ff=no 설정이면 git 이 스쿼시를 거부한다
+        ref, before = self._branch_first(ref), self.unmerged()
+        tip = self._rev(ref + "^{commit}")
+        if tip and self._run("merge-base", tip, "HEAD", check=False).strip() == tip:     # git 은 말없이 성공으로 끝낸다
+            raise GitError(["merge"], 1, "", tr("이미 현재 브랜치에 반영된 변경이라 바뀔 것이 없습니다."))
         args = ["merge", ref]
+        if squash:
+            args[1:1] = ["--ff", "--squash"]        # --ff: merge.ff=no 설정이면 git 이 스쿼시를 거부한다
         if no_ff:
             args.insert(1, "--no-ff")
         if ff_only:
             args.insert(1, "--ff-only")
         if no_commit:
             args.insert(1, "--no-commit")
-        return self._run(*args)
+        try:
+            return self._run(*args)
+        except GitError as e:
+            return self._or_conflict(e, before)
 
     def amend_message(self, message: str):
         """HEAD 커밋 메시지만 바꾼다(--only: 스테이지된 변경은 끼워 넣지 않음)."""
-        return self._run("commit", *self._AS_TYPED, "--amend", "--only", "-m", message)
+        return self._run("commit", "--amend", "--only", "-F", "-", stdin_text=message)
 
     def format_patch(self, commit_hash: str, out_dir: str) -> str:
         """커밋 하나를 .patch 파일로 저장하고 만든 파일 경로를 돌려준다."""
-        return self._run("format-patch", "-1", "--no-cover-letter", commit_hash, "-o", out_dir).strip()
+        if self._mainline(commit_hash):     # git 은 말없이 다른 커밋(머지가 아닌 앞 커밋)의 패치를 만든다
+            raise GitError(["format-patch"], 1, "", tr("머지 커밋은 패치 파일로 저장할 수 없습니다. 합쳐진 커밋을 하나씩 저장하세요."))
+        path = self._run("-c", "format.useAutoBase=false", "format-patch", "-1", "--no-cover-letter", *_DIFF_OPTS, commit_hash, "-o", out_dir).strip()
+        # git 은 파일 이름에서 한글을 빼므로 한글 제목이면 모두 "0001-.patch" 가 되어 앞에 저장한 패치를 덮어쓴다
+        title = self._run("log", "-1", "--format=%h-%s", commit_hash, "--")
+        named = os.path.join(out_dir, re.sub(r"[^\w.]+", "-", title)[:60].strip("-.") + ".patch")
+        os.replace(path, named)
+        return named
 
     def _recover_autostash(self) -> bool:
         """git 2.24 등은 시작하자마자 거부된 리베이스에서 자동 보관한 변경을 되돌리지 않는다. 변경은 사라져 보이고
@@ -1460,13 +1645,17 @@ class GitClient:
         return False
 
     def rebase(self, upstream: str):
-        args = ["-c", "rebase.autoStash=true", "rebase", self._branch_first(upstream)]
+        args, before = ["-c", "rebase.autoStash=true", "rebase", self._branch_first(upstream)], self.unmerged()
+        head = self.head_hash()
         try:
             out = self._run(*args)
-        except GitError:
-            self._recover_autostash()
-            raise
+        except GitError as e:
+            if self._recover_autostash():
+                raise
+            return self._or_conflict(e, before)
         self._after_autostash(args)
+        if self.head_hash() == head:
+            self.notice = tr("이미 그 위에 있어 바뀐 것이 없습니다.")
         return out
 
     def rebase_interactive(self, base: str, todo_text: str) -> str:
@@ -1486,24 +1675,25 @@ class GitClient:
             # missingCommitsCheck: 사용자가 창에서 drop 을 골랐으므로 git 이 다시 따지지 않게 한다
             # 스쿼시는 안내 글을 주석으로 붙였다가 지운다. 주석 문자가 # 이면 "#1234 수정" 같은 메시지까지 지워진다
             squash = re.search(r"^s ", todo_text, re.M)
-            cmd = [*_GIT, *(self._COMMENT if squash else []), "-c", "rebase.missingCommitsCheck=ignore",
-                   "-c", "rebase.autoStash=true", "rebase", "-i", base]
-            proc = subprocess.run(
-                cmd, cwd=self.workdir, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
-            )
-            if proc.returncode != 0:
-                raise GitError(["rebase", "-i", base], proc.returncode, proc.stdout, proc.stderr)
+            before = self.unmerged()
+            try:
+                out = self._run(*(self._COMMENT if squash else []), "-c", "rebase.missingCommitsCheck=ignore",
+                                "-c", "rebase.autoStash=true", "rebase", "-i", base, env=env)
+            except GitError as e:
+                if self._recover_autostash():
+                    raise
+                return self._or_conflict(e, before)
             self._after_autostash(["rebase", "-i", base])
-            return proc.stdout + proc.stderr
+            return out
         finally:
             try:
                 os.remove(todo_path)
             except OSError:
                 pass
 
-    _COMMENT = ["-c", "core.commentChar=\x01"]      # 커밋 메시지에 쓰일 리 없는 문자
+    # 편집기를 거치는 커밋에는 git 이 안내 글을 주석으로 붙이므로 주석을 지우게 한다. 주석 문자는 메시지에 쓰일 리 없는 것으로 바꾼다
+    _STRIP = ["-c", "commit.cleanup=strip"]
+    _COMMENT = [*_STRIP, "-c", "core.commentChar=\x01"]
 
     def _keep_hash_lines(self) -> list:
         """이어 가는 커밋의 메시지에서 # 로 시작하는 줄이 지워지지 않게 하는 옵션.
@@ -1512,7 +1702,7 @@ class GitClient:
         try:
             with open(os.path.join(gd, "rebase-merge", "message-squash"), "rb") as f:
                 if not f.read(1) == b"\x01":      # 터미널에서 시작한 스쿼시는 그때의 주석 문자를 써야 이어진다
-                    return []
+                    return self._STRIP
         except OSError:
             pass
         for name in ("MERGE_MSG", os.path.join("rebase-merge", "message")):
@@ -1531,7 +1721,7 @@ class GitClient:
     def operation_continue(self, op: str) -> str:
         keep = self._keep_hash_lines()
         if op == "merge":
-            return self._run("commit", *self._AS_TYPED, "--no-edit")
+            return self._run("commit", "--no-edit")
         try:
             out = self._run(*keep, op, "--continue")
         except GitError:
@@ -1572,10 +1762,12 @@ class GitClient:
 
     def _apply_commit(self, op: str, commit_hash: str, *opts) -> str:
         """cherry-pick / revert. 이미 반영된 변경이라 할 일이 없으면 멈춘 상태를 풀고 그렇게 알린다."""
-        busy = self.current_operation()
+        busy, before = self.current_operation(), self.unmerged()
         try:
             return self._run(op, *opts, *self._mainline(commit_hash), commit_hash)
         except GitError as e:
+            if not busy and not before and self.unmerged():
+                return self._or_conflict(e, before)
             stopped = self.current_operation() == op     # 변경 때문에 거부된 것이면 진행 중이 아니고 stderr 에 이유가 있다
             if busy or self.unmerged() or not (stopped or not e.stderr.strip()) \
                     or self._run("diff", "--cached", "--name-only", check=False).strip():
@@ -1594,6 +1786,8 @@ class GitClient:
         return self._apply_commit("revert", commit_hash, "--no-edit")
 
     def tag(self, name: str, target: str = "HEAD"):
+        if name == "HEAD":      # git 은 받아 주지만, 그 뒤로 HEAD 가 현재 위치인지 태그인지 모호해진다
+            raise GitError(["tag"], 1, "", tr("HEAD 는 현재 위치를 뜻하는 이름이라 태그 이름으로 쓸 수 없습니다."))
         return self._run("-c", "tag.gpgSign=false", "tag", "--", name, target)    # 서명 태그는 설명이 필요해 이름만으로 만들 수 없다
 
     # ---------------------------------------------------------------- stash
@@ -1603,7 +1797,13 @@ class GitClient:
             args.append("-u")
         if message:
             args += ["-m", message]
-        return self._run(*args)
+        if not self.head_hash():
+            raise GitError(args, 1, "", tr("첫 커밋을 하기 전에는 변경을 보관할 수 없습니다."))
+        before = self._rev("refs/stash")
+        out = self._run(*args)
+        if self._rev("refs/stash") == before:
+            self.notice = tr("보관할 변경이 없습니다.")
+        return out
 
     def stash_apply(self, ref: str, pop=False):
         clean = not self.unmerged()     # 이미 충돌 중이면 남의 충돌을 건드리지 않는다
@@ -1625,10 +1825,14 @@ class GitClient:
         return self._run("stash", "drop", ref)
 
     # -------------------------------------------------------------- network
+    # fetch.pruneTags 설정이 있으면 --prune 이 아직 올리지 않은 로컬 태그까지 지운다
+    _PRUNE = ["--prune", "--no-prune-tags"]
+
     def fetch(self, prune=True, on_progress=None):
+        self.need_remote()
         args = ["fetch", "--all", "--progress"]
         if prune:
-            args.append("--prune")
+            args += self._PRUNE
         return self._run_streaming(*args, on_progress=on_progress)
 
     def _refuse_overwriting(self, target: str, args):
@@ -1692,7 +1896,7 @@ class GitClient:
         config = ["-c", "rebase.autoStash=true", "-c", "merge.autoStash=true"]
         args = [*config, "pull", "--progress", *self.PULL_MODES.get(mode, [])]
         # --prune: 원격에서 지운 브랜치를 낡은 기록으로 "이미 최신" 이라 하지 않게
-        self._run_streaming("fetch", "--prune", "--progress", on_progress=on_progress)
+        self._run_streaming("fetch", *self._PRUNE, "--progress", on_progress=on_progress)
         if GitClient._cancel.is_set():      # 여기까지는 끊어도 안전하다. 합치기는 끝까지 간 뒤 pull 이 되돌린다
             raise Cancelled()
         self._refuse_overwriting("@{upstream}", args)
@@ -1702,10 +1906,13 @@ class GitClient:
             # 인자 없는 rebase 는 pull 처럼 업스트림과 fork-point 를 쓴다
             args = [*config, "rebase"] if mode == "rebase" else \
                 [*config, "merge", "--progress", *self.PULL_MODES[mode][1:], "@{upstream}"]
+        before = self.unmerged()
         try:
             out = self._run_streaming(*args, on_progress=on_progress, cancelable=False)
         except GitError:
-            self._recover_autostash()
+            if not self._recover_autostash() and not before and self.unmerged():    # 실패로 끝내야 Sync 가 Push 까지 가지 않는다
+                raise GitError(args, 1, "", tr("받은 변경을 합치다 충돌이 나서 멈췄습니다. '충돌 해결…'로 처리한 뒤 '계속'을 누르세요. "
+                                               "그만두려면 '중단'을 누르세요.")) from None
             raise
         self._after_autostash(args)
         return out
@@ -1742,6 +1949,7 @@ class GitClient:
         if force:
             args.append("--force-with-lease")
         if set_upstream_branch:
+            self.need_remote()
             # 이름만 넘기면 그 이름의 로컬 브랜치가 올라간다. 지금 브랜치를 그 이름의 원격 브랜치로 보낸다.
             target = remote or self.default_remote(), f"refs/heads/{set_upstream_branch}"
             args += ["--set-upstream", target[0], f"HEAD:{target[1]}"]

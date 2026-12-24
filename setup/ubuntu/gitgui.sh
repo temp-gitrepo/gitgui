@@ -56,8 +56,10 @@ installed() { [ -x "$ROOT/bin/bash" ]; }
 need_installed() { installed || { warn "chroot 환경이 없습니다. 먼저 메뉴 1번(설치)을 하세요."; return 1; }; }
 
 # 이 chroot 에서 앱이 실행 중인지 본다(다른 창이 떠 있으면 마운트를 해제하면 안 된다).
-app_pids() { pgrep -f "$HERE/run.py" 2>/dev/null; }
-app_running() { pgrep -f "chroot $ROOT /usr/bin/setpriv" >/dev/null 2>&1; }
+# pgrep 은 정규식으로 찾는다. 경로에 + ( ) 같은 글자가 있어도 맞게 한다
+literal() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+app_pids() { pgrep -f "$(literal "$HERE/run.py")" 2>/dev/null; }
+app_running() { pgrep -f "chroot $(literal "$ROOT") /usr/bin/setpriv" >/dev/null 2>&1; }
 mounts_under() { awk -v r="$ROOT" 'index($2, r "/") == 1 {print $2}' /proc/mounts; }
 
 # ---------- 마운트 ----------
@@ -99,6 +101,7 @@ umount_all() {
     fi
     sudo bash -c '
     awk -v r="$1" "index(\$2, r \"/\") == 1 {print \$2}" /proc/mounts | sort -r | while read -r m; do
+        m=$(printf "%b" "$m")      # 이름에 공백이 있는 디스크는 \040 으로 적혀 있다
         umount "$m" 2>/dev/null || umount -l "$m"
     done
     ' _ "$ROOT"
@@ -115,7 +118,7 @@ command -v debootstrap >/dev/null || { apt-get update && apt-get install -y debo
 [ -e "/usr/share/debootstrap/scripts/$SUITE" ] || ln -s gutsy "/usr/share/debootstrap/scripts/$SUITE"
 
 echo "== 2/5 기본 시스템 내려받기 ($ROOT, 약 300MB)"
-if [ -x "$ROOT/bin/bash" ]; then
+if [ -x "$ROOT/bin/bash" ] && [ ! -d "$ROOT/debootstrap" ]; then      # 받다가 끊기면 debootstrap 폴더가 남는다. 다시 받는다
     echo "이미 있습니다. 건너뜁니다."
 else
     # 14.04 의 키링에 focal 서명 키가 없을 수 있다. 검증 실패 시에만 검증 없이 다시 시도한다.
@@ -226,6 +229,7 @@ do_run() {   # 마운트 → 실행 → (앱이 끝나면) 마운트 해제
     done
     [ "$rc" -eq 0 ] || warn "프로그램이 오류 코드 $rc 로 끝났습니다."
     umount_all
+    return "$rc"
 }
 
 # ---------- 4. 앱 종료 ----------
@@ -272,7 +276,12 @@ do_remove() {
 
 # ---------- 시작 ----------
 [ -n "$GITGUI_UMOUNT" ] && { umount_all; exit 0; }
-if [ "$RUN_ONLY" -eq 1 ]; then do_run; exit $?; fi
+if [ "$RUN_ONLY" -eq 1 ]; then
+    do_run; rc=$?
+    # 아이콘으로 열면 끝나자마자 터미널이 닫혀 오류를 읽을 수 없다
+    [ "$rc" -ne 0 ] && [ -t 0 ] && read -r -p "실패했습니다. Enter 를 누르면 닫습니다. " _
+    exit "$rc"
+fi
 [ -n "$GITGUI_UBUNTU_NOMENU" ] && return 0 2>/dev/null   # 시험용: 함수만 불러오고 메뉴는 열지 않는다
 
 while true; do

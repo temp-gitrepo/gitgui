@@ -11,6 +11,11 @@ ROOT="$(cd "$HERE/../.." && pwd -P)"
 CFG="$HERE/.gitgui_env"
 REQ="$ROOT/requirements.txt"
 VENV="$ROOT/.venv"
+# 바탕화면 앱으로 열면 PATH 에 Homebrew 가 없어 git·git-lfs 를 못 찾는다
+for d in /usr/local/bin /opt/homebrew/bin; do
+    case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
+done
+export PATH
 RUN_ONLY=0
 APP_ARGS=()
 for a in "$@"; do
@@ -21,6 +26,11 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*"; }
 ok()   { printf '\033[32m%s\033[0m\n' "$*"; }
 err()  { printf '\033[31m%s\033[0m\n' "$*"; }
+# 바탕화면 앱은 터미널 없이 돌아 글이 보이지 않는다. 그때는 알림 창으로 알린다
+tell() {
+    if [ ! -t 1 ] && command -v osascript >/dev/null 2>&1; then osascript -e "display alert \"GitGui\" message \"$1\"" >/dev/null
+    else warn "$1"; fi
+}
 pause() { read -r -p "계속하려면 Enter " _; }
 
 # ---------- 환경 찾기 ----------
@@ -81,7 +91,7 @@ load_cfg() {
 }
 need_env() {
     load_cfg && [ -x "$PYTHON" ] && return 0
-    warn "설치된 환경이 없습니다. 먼저 1번(설치)을 하세요."; return 1
+    tell "설치된 환경이 없습니다. 먼저 1번(설치)을 하세요."; return 1
 }
 
 # ---------- 1. 설치 ----------
@@ -184,11 +194,12 @@ pip_install() {
 }
 
 # ---------- 실행 / 종료 ----------
-app_pids() { pgrep -f "$ROOT/run.py" 2>/dev/null; }
+# pgrep 은 정규식으로 찾는다. 경로에 + ( ) 같은 글자가 있어도 맞게 한다
+app_pids() { pgrep -f "$(printf '%s' "$ROOT/run.py" | sed 's/[][\.*^$+?(){}|]/\\&/g')" 2>/dev/null; }
 
 start_app() {   # $1 = wait 이면 끝날 때까지 기다림
     need_env || return
-    [ -n "$(app_pids)" ] && { warn "이미 실행 중입니다. 먼저 종료(4번)하세요."; return; }
+    [ -n "$(app_pids)" ] && { tell "이미 실행 중입니다. 창이 안 보이면 메뉴 4번(종료)을 한 뒤 다시 여세요."; return; }
     if [ "${1:-}" = "wait" ]; then
         say "실행 중... (창을 닫으면 메뉴로 돌아옵니다)"
         "$PYTHON" "$ROOT/run.py" "${APP_ARGS[@]+"${APP_ARGS[@]}"}"

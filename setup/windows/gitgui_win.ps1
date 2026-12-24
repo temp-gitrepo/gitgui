@@ -14,6 +14,8 @@ $VenvDir = Join-Path $Root ".venv"
 $PyMin = [version]"3.9"; $PyMax = [version]"3.13"
 
 function Say($m, $c = "Gray") { Write-Host $m -ForegroundColor $c }
+# 바로가기는 검은 창을 최소화해 열므로 글이 보이지 않는다. 그때는 알림 창으로 알린다
+function Tell($m) { if ($Run) { (New-Object -ComObject WScript.Shell).Popup($m, 0, "GitGui", 48) | Out-Null } else { Say $m Yellow } }
 function Pause-Key { Read-Host "계속하려면 Enter" | Out-Null }
 
 # ---------- 환경 찾기 ----------
@@ -79,7 +81,7 @@ function Save-Cfg($kind, $python, $conda, $name) {
 
 function Need-Env {
     $c = Load-Cfg
-    if (-not $c -or -not (Test-Path $c.python)) { Say "설치된 환경이 없습니다. 먼저 1번(설치)을 하세요." Yellow; return $null }
+    if (-not $c -or -not (Test-Path $c.python)) { Tell "설치된 환경이 없습니다. setup\windows\gitgui.bat 를 열어 1번(설치)을 먼저 하세요."; return $null }
     Use-CondaPath $c.python
     return $c
 }
@@ -304,13 +306,15 @@ function Pip-Install($python) {
 # ---------- 2·3. 실행 ----------
 function Start-App([bool]$Wait) {
     $c = Need-Env; if (-not $c) { return }
-    if (Get-AppProcs) { Say "이미 실행 중입니다. 먼저 종료(4번)하세요." Yellow; return }
+    if (Get-AppProcs) { Tell "이미 실행 중입니다. 창이 안 보이면 메뉴 4번(종료)을 한 뒤 다시 여세요."; return }
     $a = @((Join-Path $Root "run.py")) + $AppArgs
     if ($Wait) {
         Say "실행 중... (창을 닫으면 메뉴로 돌아옵니다)" Cyan
         & $c.python @a
     } else {
         $p = Start-Process -FilePath $c.python -ArgumentList ($a | ForEach-Object { '"' + $_ + '"' }) -WorkingDirectory $Root -WindowStyle Hidden -PassThru
+        $null = $p.Handle      # 미리 잡아 두어야 끝난 뒤에 종료 코드를 읽을 수 있다
+        if ($p.WaitForExit(3000) -and $p.ExitCode) { Tell "앱이 시작하자마자 끝났습니다. 메뉴 3번에서 오류 로그를 보며 실행해 원인을 확인하세요."; return }
         $p.Id | Set-Content $PidFile
         Say "백그라운드로 실행했습니다(PID $($p.Id))." Green
     }
@@ -404,8 +408,7 @@ if ($Release) {
     return
 }
 if ($Run) {                               # 메뉴 없이 앱만 실행
-    if (-not (Need-Env)) { Read-Host "환경이 없습니다. 메뉴로 열어 1번(설치)을 먼저 하세요. Enter" | Out-Null }
-    else { Start-App $false }
+    Start-App $false
     return
 }
 while ($true) {

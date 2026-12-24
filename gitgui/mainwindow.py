@@ -34,7 +34,7 @@ from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictReso
                       DiffPanel, encoding_name, GitignoreDialog, GraphDelegate, InteractiveRebaseDialog,
                       ProgressDialog, RemoteManagerDialog, RepoListWidget, RepoSettingsDialog, TextDialog,
                       WorktreeAddDialog, _parse_refs, action_icon, amp, avatar_pixmap,
-                      REPO_CURRENT_ROLE, LogView)
+                      REPO_CURRENT_ROLE, LogView, show_message)
 from .workers import run_async, run_blocking
 
 
@@ -393,10 +393,10 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------- actions
     def _build_actions(self):
         m_repo = self.menuBar().addMenu(tr("저장소"))
-        self._act(m_repo, tr("열기 또는 새로 만들기…"), self.choose_repo, "Ctrl+O")
-        self._act(m_repo, tr("그룹 생성…"), lambda: self._add_repo_group())
-        self._act(m_repo, tr("클론…"), self._clone_repo, "Ctrl+Shift+O")
-        self._act(m_repo, tr("저장소 찾기…"), self._search_repos)
+        self._act(m_repo, tr("열기 또는 새로 만들기…"), self.choose_repo, "Ctrl+O", free=True)
+        self._act(m_repo, tr("그룹 생성…"), lambda: self._add_repo_group(), free=True)
+        self._act(m_repo, tr("클론…"), self._clone_repo, "Ctrl+Shift+O", free=True)
+        self._act(m_repo, tr("저장소 찾기…"), self._search_repos, free=True)
         self._act(m_repo, tr("저장소 닫기"), self._close_repo)
         m_repo.addSeparator()
         self._act(m_repo, tr("워크트리 추가…"), self._add_worktree)
@@ -409,11 +409,11 @@ class MainWindow(QMainWindow):
         self._act(m_repo, tr("저장소 설정…"), self._repo_settings, "Alt+Return")
         m_cfg = m_repo.addMenu(tr("Git 설정 파일 편집"))
         self._act(m_cfg, tr("이 저장소(.git/config)…"), lambda: self._edit_git_config("local"))
-        self._act(m_cfg, tr("전역(~/.gitconfig)…"), lambda: self._edit_git_config("global"))
+        self._act(m_cfg, tr("전역(~/.gitconfig)…"), lambda: self._edit_git_config("global"), free=True)
         self._act(m_repo, tr(".gitignore 편집…"), self._edit_gitignore)
         self._act(m_repo, tr("새로고침"), self.refresh, "F5")
         m_repo.addSeparator()
-        self._act(m_repo, tr("종료"), self.close, "Ctrl+Q")
+        self._act(m_repo, tr("종료"), self.close, "Ctrl+Q", free=True)
 
         m_remote = self.menuBar().addMenu(tr("원격"))
         self._act(m_remote, "Fetch", self.do_fetch)
@@ -431,7 +431,7 @@ class MainWindow(QMainWindow):
         self._act(m_remote, tr("원격 관리…"), self._manage_remotes)
 
         m_local = self.menuBar().addMenu(tr("로컬"))
-        self._act(m_local, tr("커밋 메시지 입력으로 이동"), self.commit_msg.setFocus, "Ctrl+K")
+        self._act(m_local, tr("커밋 메시지 입력으로 이동"), self._to_commit_box, "Ctrl+K")
         self._act(m_local, tr("스테이지"), self.stage_selected, "Ctrl+T")
         self._act(m_local, tr("언스테이지"), self.unstage_selected, "Ctrl+U")
         self._act(m_local, tr("되돌리기(변경 버림)…"), self.discard_selected)
@@ -442,7 +442,8 @@ class MainWindow(QMainWindow):
         self._act(m_local, tr("추적 안 되는 파일 정리(clean)…"), self._clean_untracked)
         m_local.addSeparator()
         self._act(m_local, tr("마지막 커밋 취소(변경은 스테이지에 남김)…"), self._undo_last_commit)
-        self._act(m_local, tr("마지막 커밋 메시지 수정"), lambda: self.amend_cb.setChecked(True))
+        self._act(m_local, tr("마지막 커밋 메시지 수정"),
+                  lambda: (self.amend_cb.setChecked(True), self._to_commit_box()))
         m_local.addSeparator()
         self._act(m_local, tr("스태시 저장…"), self.stash_save)
         self._act(m_local, tr("최근 스태시 적용"), self.apply_latest_stash)
@@ -506,14 +507,14 @@ class MainWindow(QMainWindow):
             m_lang.addAction(act)
 
         m_info = self.menuBar().addMenu(tr("정보"))
-        self._act(m_info, tr("GitGui 정보"), self.show_about)
+        self._act(m_info, tr("GitGui 정보"), self.show_about, free=True)
 
         # 툴바: 아이콘 + 아래 글자(색만으로 구분하지 않게). 드롭다운(▾)은 관련 동작 묶음.
         tb = self.addToolBar("main")
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         tb.setIconSize(QSize(28, 28))
-        self._act(tb, tr("열기"), self.choose_repo, icon="open")
+        self._act(tb, tr("열기"), self.choose_repo, icon="open", free=True)
         self._act(tb, tr("새로고침"), self.refresh, icon="refresh")
         tb.addSeparator()
         self._act(tb, "Fetch", self.do_fetch, icon="fetch")
@@ -538,9 +539,19 @@ class MainWindow(QMainWindow):
                                          icon="stash_apply", menu=[])
         self.apply_stash_act.menu().aboutToShow.connect(self._fill_stash_menu)
 
-    def _act(self, target, text, slot, shortcut=None, icon=None, menu=None):
+    def _need_repo(self) -> bool:
+        """열어 둔 저장소가 있는지. 없으면 눌러도 아무 일이 없는 까닭을 상태 표시줄에 알린다."""
+        if not self.client:
+            self.statusBar().showMessage(tr("저장소를 먼저 여세요."), 4000)
+        return bool(self.client)
+
+    def _act(self, target, text, slot, shortcut=None, icon=None, menu=None, free=False):
+        """free=True: 저장소를 열지 않아도 쓸 수 있는 동작."""
+        def run(fn):
+            if not self._repo_gone() and (free or self._need_repo()):
+                fn()
         act = QAction(text, self)
-        act.triggered.connect(lambda _checked=False: self._repo_gone() or slot())
+        act.triggered.connect(lambda _checked=False: run(slot))
         if shortcut:
             act.setShortcut(QKeySequence(shortcut))
         if icon:
@@ -548,7 +559,7 @@ class MainWindow(QMainWindow):
         if menu is not None:
             m = QMenu(self)
             for label, fn in menu:
-                m.addAction(label, lambda _checked=False, f=fn: self._repo_gone() or f())
+                m.addAction(label, lambda _checked=False, f=fn: run(f))
             act.setMenu(m)
         target.addAction(act)
         if menu is not None and isinstance(target, QToolBar):
@@ -563,8 +574,9 @@ class MainWindow(QMainWindow):
         if not stashes:
             m.addAction(tr("(스태시 없음)")).setEnabled(False)
         for ref, msg in stashes:
-            m.addAction(amp(tr(f"{ref}  {msg}  적용")), lambda r=ref, t=msg: self._stash_action("apply", r, t))
-            m.addAction(amp(tr(f"{ref}  {msg}  꺼내기(pop)")),
+            shown = msg if len(msg) <= 80 else msg[:80] + "…"       # 길면 화면 밖으로 밀려 뒤의 적용·꺼내기를 구분할 수 없다
+            m.addAction(amp(tr(f"{ref}  {shown}  적용")), lambda r=ref, t=msg: self._stash_action("apply", r, t))
+            m.addAction(amp(tr(f"{ref}  {shown}  꺼내기(pop)")),
                         lambda r=ref, t=msg: self._stash_action("pop", r, t))
 
     def apply_latest_stash(self):
@@ -611,7 +623,7 @@ class MainWindow(QMainWindow):
         """git 이 설치되지 않았으면 알린다."""
         if shutil.which("git"):
             return False
-        QMessageBox.critical(self, tr("오류"), tr("'git' 실행 파일을 찾을 수 없습니다. PATH를 확인하세요."))
+        show_message(self, tr("오류"), tr("'git' 실행 파일을 찾을 수 없습니다. PATH를 확인하세요."))
         return True
 
     def choose_repo(self):
@@ -637,7 +649,7 @@ class MainWindow(QMainWindow):
             try:
                 GitClient.init_repo(d)
             except GitError as e:
-                QMessageBox.critical(self, tr("저장소 만들기 실패"), str(e))
+                show_message(self, tr("저장소 만들기 실패"), str(e))
                 return
         self.open_repo(d)
 
@@ -667,7 +679,7 @@ class MainWindow(QMainWindow):
             tr("저장소 찾기"), delay_ms=300 if opening else 0, cancelable=True, use_step=True)
         if not ok:
             if found != str(Cancelled()):
-                QMessageBox.critical(self, tr("저장소 찾기 실패"), found)
+                show_message(self, tr("저장소 찾기 실패"), found)
             if opening and GitClient.find_repo(root):    # 찾기만 멈춘 것이니 고른 저장소는 연다
                 self.open_repo(root)
             return True
@@ -777,7 +789,7 @@ class MainWindow(QMainWindow):
             return
         ok, out = run_blocking(self, self.client.worktree_prune, tr("워크트리 정리"))
         if not ok:
-            QMessageBox.critical(self, tr("워크트리 정리 실패"), out)
+            show_message(self, tr("워크트리 정리 실패"), out)
             return
         QMessageBox.information(self, tr("워크트리 정리"), out.strip() or tr("정리할 워크트리가 없습니다."))
 
@@ -794,8 +806,8 @@ class MainWindow(QMainWindow):
             self._do(lambda: self.client.submodule_add(url.strip(), path.strip()))
 
     def _update_submodules(self):
-        if self.client:
-            self._do(self.client.submodule_update)
+        if self.client and self._do(self.client.submodule_update, tr("서브모듈 업데이트")):
+            self.statusBar().showMessage(tr("서브모듈을 저장소에 기록된 커밋에 맞췄습니다."), 4000)
 
     # ------------------------------------------------------------ settings
     def _repo_settings(self):
@@ -1228,7 +1240,7 @@ class MainWindow(QMainWindow):
             self, lambda on_step, is_cancelled: self._collect_refresh(client, ref_filter, on_step),
             tr("새로고침"), use_step=True)
         if not ok:
-            QMessageBox.critical(self, tr("git 오류"), data)
+            show_message(self, tr("git 오류"), data)
             return
         if client is not self.client:   # 기다리는 사이 다른 저장소로 바뀌었으면 버린다
             return
@@ -1239,7 +1251,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             from . import crashlog
             crashlog.log_exception(*sys.exc_info(), context="refresh()")
-            QMessageBox.critical(
+            show_message(
                 self, tr("내부 오류"),
                 tr(f"새로고침 중 예상치 못한 오류가 발생했습니다(로그에 남겼습니다):\n\n{e}"))
 
@@ -1572,17 +1584,29 @@ class MainWindow(QMainWindow):
     def _selected_rows(self, view):
         return sorted({i.row() for i in view.selectionModel().selectedRows()})
 
+    def _has_picked(self, paths) -> bool:
+        """고른 파일이 있는지. 없으면 단추를 눌러도 아무 일이 없는 까닭을 상태 표시줄에 알린다."""
+        if self._need_repo() and not paths:
+            self.statusBar().showMessage(tr("파일을 먼저 고르세요."), 4000)
+        return bool(self.client and paths)
+
     def stage_selected(self):
         paths = self.unstaged_model.paths(self._selected_rows(self.unstaged_view))
-        if not self.client or not paths:
-            return
-        self._do(lambda: self.client.stage(paths))
+        if self._has_picked(paths) and self._markers_ok(paths):
+            self._do(lambda: self.client.stage(paths))
+
+    def _markers_ok(self, paths) -> bool:
+        """충돌 표시가 남은 파일을 올리면 해결된 것으로 처리되어 표시가 그대로 커밋된다. 그 전에 묻는다."""
+        left = self._read(lambda: self.client.left_markers(paths))
+        return left is not None and (not left or QMessageBox.question(
+            self, tr("충돌 해결"), tr("충돌 표시(<<<<<<<)가 남아 있습니다. 그대로 해결된 것으로 할까요?") + "\n\n" + self._names(left),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes)
 
     def unstage_selected(self):
         items = [self.staged_model.item_at(r) for r in self._selected_rows(self.staged_view)]
         # 이름 바꾸기는 옛 이름까지 함께 내려야 삭제가 스테이지에 남지 않는다
         paths = [p for fc in items if fc for p in (fc.path, fc.orig_path) if p]
-        if not self.client or not paths:
+        if not self._has_picked(paths):
             return
         self._do(lambda: self.client.unstage(paths))
 
@@ -1597,6 +1621,8 @@ class MainWindow(QMainWindow):
             return
         # 이름 바꾸기는 옛 이름도 함께 커밋해야 삭제가 남지 않는다
         olds = [fc.orig_path for fc in map(view.model().item_at, rows) if fc and fc.orig_path]
+        if self._read(lambda: (self.client.check_commit_paths(paths + olds),)) is None or not self._markers_ok(paths):
+            return
         if view is self.staged_view:
             partial = [p for p in paths if p in set(self.unstaged_model.paths(range(self.unstaged_model.rowCount())))]
             if partial and QMessageBox.question(
@@ -1605,14 +1631,19 @@ class MainWindow(QMainWindow):
                        "스테이지한 부분만 커밋하려면 아래의 '커밋' 버튼을 쓰세요. 그래도 계속할까요?")
                     + "\n\n" + self._names(partial), QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
-        msg, ok = QInputDialog.getMultiLineText(
-            self, tr("선택한 파일 커밋"), tr(f"커밋 메시지 (파일 {len(paths)}개):\n") + "\n".join(paths[:8]) +
-            ("\n…" if len(paths) > 8 else ""), self.commit_msg.toPlainText())
-        msg = msg.strip()
-        if not ok or not msg:
-            return
-        if self._do(lambda: self.client.commit_paths(msg, paths + olds), tr("커밋")):
+        if self._ask_message(tr("선택한 파일 커밋"), tr(f"커밋 메시지 (파일 {len(paths)}개):\n") + "\n".join(paths[:8]) +
+                             ("\n…" if len(paths) > 8 else ""), self.commit_msg.toPlainText(),
+                             lambda msg: self._do(lambda: self.client.commit_paths(msg, paths + olds), tr("커밋"))):
             self.commit_msg.clear()
+
+    def _ask_message(self, title, label, text, commit) -> bool:
+        """메시지를 묻고 commit(메시지)를 부른다. 실패하면(훅이 거부 등) 쓴 글 그대로 창을 다시 연다."""
+        while True:
+            text, ok = QInputDialog.getMultiLineText(self, title, label, text)
+            if not ok or not text.strip():
+                return False
+            if commit(text.strip()):
+                return True
 
     @staticmethod
     def _names(paths) -> str:
@@ -1649,7 +1680,7 @@ class MainWindow(QMainWindow):
 
     def discard_selected(self):
         paths = self.unstaged_model.paths(self._selected_rows(self.unstaged_view))
-        loss = self._loss_note(paths) if self.client and paths else None
+        loss = self._loss_note(paths) if self._has_picked(paths) else None
         if loss is None:
             return
         note, new = loss
@@ -1693,7 +1724,7 @@ class MainWindow(QMainWindow):
             enc = dict(self.client.conflict_encodings(path), reload=reload)
             merged = self.client.conflict_text(path)
         except OSError as e:
-            QMessageBox.critical(self, tr("오류"), str(e))
+            show_message(self, tr("오류"), str(e))
             return
         dlg = ConflictResolveDialog(self, path, versions["base"], versions["ours"],
                                     versions["theirs"], merged, self.client.conflict_sides(path), enc)
@@ -1768,7 +1799,7 @@ class MainWindow(QMainWindow):
                  "discard": {"reverse": True}}[action]
         ok, msg = run_blocking(self, lambda: client.apply_patch(patch, path=path, **flags), tr("헝크 적용 중"))
         if not ok:
-            QMessageBox.critical(self, tr("헝크 적용 실패"), msg)
+            show_message(self, tr("헝크 적용 실패"), msg)
         self.refresh()
 
     def _file_menu(self, view, pos):
@@ -1876,7 +1907,7 @@ class MainWindow(QMainWindow):
         try:
             added = self.client.ignore(patterns)
         except (GitError, OSError) as e:
-            QMessageBox.critical(self, tr("오류"), str(e))
+            show_message(self, tr("오류"), str(e))
             return
         self.statusBar().showMessage(
             tr(f".gitignore 에 추가: {', '.join(added)}") if added else tr("이미 .gitignore 에 있습니다"), 5000)
@@ -1885,7 +1916,7 @@ class MainWindow(QMainWindow):
     def _show_blame(self, path):
         ok, text = run_blocking(self, lambda: self.client.blame(path), f"Blame — {path}")
         if not ok:
-            QMessageBox.critical(self, tr("Blame 실패"), text)
+            show_message(self, tr("Blame 실패"), text)
             return
         TextDialog(self, f"Blame — {path}", text or tr("(내용 없음, 추적되지 않는 파일일 수 있습니다)")).exec()
 
@@ -1894,16 +1925,27 @@ class MainWindow(QMainWindow):
             return
         ok, text = run_blocking(self, self.client.reflog, "Reflog")
         if not ok:
-            QMessageBox.critical(self, tr("Reflog 실패"), text)
+            show_message(self, tr("Reflog 실패"), text)
             return
         TextDialog(self, "Reflog", text or tr("(이력 없음)")).exec()
 
     def _show_file_log(self, path):
         ok, text = run_blocking(self, lambda: self.client.file_log(path), tr(f"파일 히스토리 — {path}"))
         if not ok:
-            QMessageBox.critical(self, tr("파일 히스토리 실패"), text)
+            show_message(self, tr("파일 히스토리 실패"), text)
             return
         TextDialog(self, tr(f"파일 히스토리 — {path}"), text or tr("(이력 없음)")).exec()
+
+    def _to_commit_box(self):
+        """커밋 메시지 칸으로 간다. 그래프에서 커밋을 보고 있으면 이 칸이 가려져 있으므로 스테이징 화면으로 바꾼다."""
+        top = self.log_model.commit_at(0)
+        if top and not top.hash:
+            self.log_view.selectRow(0)          # '작업 트리' 행
+        else:
+            self.log_view.clearSelection()      # 같은 커밋을 다시 눌러도 커밋 화면으로 돌아가게
+            self._current_commit = None
+            self.right_stack.setCurrentWidget(self.worktree_page)
+        self.commit_msg.setFocus()
 
     def _amend_toggled(self, on):
         if not self.client:
@@ -1915,7 +1957,7 @@ class MainWindow(QMainWindow):
             self.commit_msg.clear()     # 자동으로 채운 앞 커밋의 메시지가 새 커밋에 쓰이지 않게
 
     def do_commit(self):
-        if not self.client:
+        if not self._need_repo():
             return
         msg = self.commit_msg.toPlainText().strip()
         if not msg:
@@ -1927,7 +1969,7 @@ class MainWindow(QMainWindow):
             return
         ok, err = run_blocking(self, lambda: self.client.commit(msg, amend=amend), tr("커밋"))
         if not ok:
-            QMessageBox.critical(self, tr("커밋 실패"), err)
+            show_message(self, tr("커밋 실패"), err)
             return
         self.commit_msg.clear()
         self.amend_cb.setChecked(False)
@@ -1938,7 +1980,7 @@ class MainWindow(QMainWindow):
         (진행 막대 · 경과 시간 · 지금 실행 중인 git 명령)을 띄운다. 끝나면 새로고침."""
         ok, msg = run_blocking(self, fn, label)
         if not ok:
-            QMessageBox.critical(self, tr("git 오류"), msg)
+            show_message(self, tr("git 오류"), msg)
         self.refresh()
         self._show_notice()
         return ok
@@ -1947,14 +1989,14 @@ class MainWindow(QMainWindow):
         """화면을 멈추지 않고 git 정보를 읽는다. 실패하면 알리고 None."""
         ok, res = run_blocking(self, fn, label)
         if not ok:
-            QMessageBox.critical(self, tr("git 오류"), res)
+            show_message(self, tr("git 오류"), res)
             return None
         return res
 
     def _show_notice(self):
         if self.client and self.client.notice:
             notice, self.client.notice = self.client.notice, ""
-            QMessageBox.information(self, "GitGui", notice)
+            show_message(self, "GitGui", notice, "information")
 
     # --------------------------------------------------------- 진행 중 작업 배너
     def _op_continue(self):
@@ -2003,7 +2045,7 @@ class MainWindow(QMainWindow):
         if not ok and msg == str(Cancelled()):
             self.statusBar().showMessage(tr(f"{label}: 취소했습니다"), 5000)
         elif not ok:
-            QMessageBox.critical(self, tr(f"{label} 실패"), msg)
+            show_message(self, tr(f"{label} 실패"), msg)
         elif msg.strip():
             self.statusBar().showMessage(f"{label}: {msg.strip().splitlines()[-1]}", 5000)
         self.refresh()
@@ -2042,10 +2084,10 @@ class MainWindow(QMainWindow):
         if not self.client:
             return
         client = self.client
-        info = self._read(lambda: (client.status(), client.push_target(), client.default_remote()))
+        info = self._read(lambda: (client.need_remote(), client.status(), client.push_target(), client.default_remote()))
         if info is None:
             return
-        st, target, remote = info
+        _none, st, target, remote = info
         if not st.upstream or target is None:
             if st.branch == "(detached)":
                 QMessageBox.information(self, "Push", tr("분리된 HEAD 는 Push 할 수 없습니다. 브랜치를 만든 뒤 Push 하세요."))
@@ -2184,7 +2226,7 @@ class MainWindow(QMainWindow):
         try:
             text = read_text_file(path)
         except OSError as e:
-            QMessageBox.critical(self, tr("오류"), str(e))
+            show_message(self, tr("오류"), str(e))
             return
         while True:
             dlg = GitignoreDialog(self, text, title)
@@ -2195,7 +2237,7 @@ class MainWindow(QMainWindow):
                 save_text_file(path, text)
                 break
             except (GitError, OSError) as e:
-                QMessageBox.critical(self, tr("오류"), str(e))
+                show_message(self, tr("오류"), str(e))
         self.refresh()
 
     # ------------------------------------------------------------- stash
@@ -2294,9 +2336,7 @@ class MainWindow(QMainWindow):
             r = payload
             if r.kind in ("local", "remote"):
                 menu.addAction(tr("체크아웃"), lambda: self._checkout_branch(r.name, r.kind))
-                # 로컬에 "origin/x" 라는 브랜치가 있으면 짧은 이름은 그 로컬을 뜻한다
-                same = any(o.name == r.name and o.full != r.full and o.kind == "local" for o in self._refs)
-                ref = r.full if same else r.name
+                ref = self._ref_arg(r, self._refs)
                 menu.addAction(tr("현재 브랜치에 머지…"), lambda: self._merge_ref(ref, tr(f"'{r.name}' 브랜치")))
                 menu.addAction(tr("현재 브랜치를 여기로 리베이스"),
                                lambda: self._rebase_onto(ref, r.name))
@@ -2416,36 +2456,49 @@ class MainWindow(QMainWindow):
         choice, ok = QInputDialog.getItem(self, title, label, items, 0, False)
         return choice if ok else None
 
-    def _ref_names(self, *kinds):
-        return [r.name for r in self._read(self.client.refs) or []
-                if r.kind in kinds and not r.name.endswith("/HEAD")]
+    @staticmethod
+    def _ref_arg(ref, refs) -> str:
+        """git 에 넘길 이름. 로컬에 "origin/x" 라는 브랜치가 있거나 태그와 이름이 같으면 짧은 이름은 다른 것을 뜻할 수 있어
+        전체 이름을 쓴다. 겹치지 않으면 짧은 이름이라야 머지 메시지가 읽기 좋다."""
+        return ref.full if any(o.name == ref.name and o.full != ref.full for o in refs) else ref.name
+
+    def _pick_ref(self, title, label, *kinds):
+        """브랜치·태그 하나를 고르게 한다. 반환값: (Ref, git 에 넘길 이름). 안 골랐으면 None."""
+        refs = self._read(self.client.refs) or []
+        items = self._ref_labels([r for r in refs if r.kind in kinds])
+        name = self._pick(title, label, list(items))
+        return (items[name], self._ref_arg(items[name], refs)) if name else None
+
+    @staticmethod
+    def _ref_labels(refs) -> dict:
+        """{화면에 보일 이름: Ref}. 이름이 같은 것이 있을 때만 뒤에 종류를 붙인다."""
+        names = [r.name for r in refs]
+        kinds = {"local": lambda n: tr(f"{n} (로컬)"), "remote": lambda n: tr(f"{n} (원격)"), "tag": lambda n: tr(f"{n} (태그)")}
+        return {kinds[r.kind](r.name) if names.count(r.name) > 1 else r.name: r for r in refs}
 
     def _checkout_pick(self):
-        if not self.client:
-            return
-        refs = [(r.name, r.kind) for r in self._read(self.client.refs) or []
-                if r.kind in ("local", "remote") and not r.name.endswith("/HEAD")]
-        name = self._pick(tr("체크아웃"), tr("브랜치:"), [n for n, _ in refs])
-        if name:
-            self._checkout_branch(name, dict(refs)[name])
+        if self.client:
+            got = self._pick_ref(tr("체크아웃"), tr("브랜치:"), "local", "remote")
+            if got:
+                self._checkout_branch(got[0].name, got[0].kind)
 
     def _pick_local_branch(self, title, handler):
         if self.client:
-            name = self._pick(tr(f"브랜치 {title}"), tr("브랜치:"), self._ref_names("local"))
-            if name:
-                handler(name)
+            got = self._pick_ref(tr(f"브랜치 {title}"), tr("브랜치:"), "local")
+            if got:
+                handler(got[0].name)
 
     def _merge_pick(self):
         if self.client:
-            name = self._pick(tr("머지"), tr("현재 브랜치에 머지할 브랜치:"), self._ref_names("local", "remote"))
-            if name:
-                self._merge_ref(name, tr(f"'{name}' 브랜치"))
+            got = self._pick_ref(tr("머지"), tr("현재 브랜치에 머지할 브랜치:"), "local", "remote")
+            if got:
+                self._merge_ref(got[1], tr(f"'{got[0].name}' 브랜치"))
 
     def _rebase_pick(self):
         if self.client:
-            name = self._pick(tr("리베이스"), tr("현재 브랜치를 이 위로 리베이스:"), self._ref_names("local", "remote"))
-            if name:
-                self._rebase_onto(name)
+            got = self._pick_ref(tr("리베이스"), tr("현재 브랜치를 이 위로 리베이스:"), "local", "remote")
+            if got:
+                self._rebase_onto(got[1], got[0].name)
 
     def _branch_for_upstream(self) -> str:
         """업스트림을 걸 수 있는 현재 브랜치. 분리된 HEAD 면 알리고 빈 문자열."""
@@ -2464,9 +2517,9 @@ class MainWindow(QMainWindow):
         branch = self._branch_for_upstream()
         if not branch:
             return
-        up = self._pick(tr("업스트림 설정"), tr(f"'{branch}' 가 따라갈 원격 브랜치:"), self._ref_names("remote"))
+        up = self._pick_ref(tr("업스트림 설정"), tr(f"'{branch}' 가 따라갈 원격 브랜치:"), "remote")
         if up:
-            self._do(lambda: self.client.set_upstream(branch, up))
+            self._do(lambda: self.client.set_upstream(branch, up[1]))
 
     def _unset_upstream(self):
         if self.client:
@@ -2476,23 +2529,24 @@ class MainWindow(QMainWindow):
 
     def _delete_tag(self):
         if self.client:
-            name = self._pick(tr("태그 삭제"), tr("삭제할 태그(로컬):"), self._ref_names("tag"))
+            got = self._pick_ref(tr("태그 삭제"), tr("삭제할 태그(로컬):"), "tag")
+            name = got and got[0].name
             if name and QMessageBox.question(self, tr("태그 삭제"), tr(f"태그 '{name}' 을(를) 삭제할까요?")) == QMessageBox.Yes:
                 self._do(lambda: self.client.delete_tag(name))
 
     def _push_tags(self):
         if not self.client:
             return
-        remote = self.client.default_remote()
-        if QMessageBox.question(self, tr("태그 Push"), tr(f"모든 태그를 {remote} 에 Push 할까요?")) == QMessageBox.Yes:
+        remote = self._read(lambda: (self.client.need_remote(), self.client.default_remote())[1])
+        if remote and QMessageBox.question(self, tr("태그 Push"), tr(f"모든 태그를 {remote} 에 Push 할까요?")) == QMessageBox.Yes:
             self._async(lambda on_progress=None: self.client.push_tags(remote, on_progress=on_progress), tr("태그 Push"))
 
     def _delete_remote_branch(self):
         if not self.client:
             return
-        name = self._pick(tr("원격 브랜치 삭제"), tr("삭제할 원격 브랜치:"), self._ref_names("remote"))
-        if name:
-            self._delete_remote_ref(name)
+        got = self._pick_ref(tr("원격 브랜치 삭제"), tr("삭제할 원격 브랜치:"), "remote")
+        if got:
+            self._delete_remote_ref(got[0].name)
 
     def _selected_worktree_paths(self):
         """작업 트리 탭에서 선택된 파일(스테이지 안 된 쪽 + 된 쪽)."""
@@ -2510,7 +2564,7 @@ class MainWindow(QMainWindow):
 
     def _untrack_selected(self):
         paths = self._selected_worktree_paths() if self.client else []
-        if not paths:
+        if not self._has_picked(paths):
             return
         tracked = set(self._read(self.client.tracked_files) or [])
         paths = [p for p in paths if p in tracked]      # 추적 안 하는 파일을 넘기면 git 이 영어 오류를 낸다
@@ -2531,7 +2585,7 @@ class MainWindow(QMainWindow):
             return
         ok, targets = run_blocking(self, self.client.clean_preview, tr("정리할 파일 찾는 중"))
         if not ok:
-            QMessageBox.critical(self, tr("정리 실패"), targets)
+            show_message(self, tr("정리 실패"), targets)
             return
         if not targets:
             QMessageBox.information(self, tr("정리"), tr("지울 추적 안 되는 파일이 없습니다."))
@@ -2561,10 +2615,7 @@ class MainWindow(QMainWindow):
     def _compare_refs(self):
         if not self.client:
             return
-        refs = {}       # 화면 이름 -> 전체 이름. 브랜치와 태그의 이름이 같으면 짧은 이름은 늘 태그를 뜻한다
-        for r in self._read(self.client.refs) or []:
-            longer = tr(f"{r.name} (태그)") if r.kind == "tag" else tr(f"{r.name} (원격)")
-            refs[longer if r.name in refs else r.name] = r.full
+        refs = {name: r.full for name, r in self._ref_labels(self._read(self.client.refs) or []).items()}
         if refs:
             refs = {"HEAD": "HEAD", **refs}     # 커밋이 없으면 HEAD 도 비교할 수 없다
         names = list(refs)
@@ -2574,7 +2625,7 @@ class MainWindow(QMainWindow):
             return
         ok, text = run_blocking(self, lambda: self.client.diff_refs(refs[a], refs[b]), tr(f"비교 — {a} ↔ {b}"))
         if not ok:
-            QMessageBox.critical(self, tr("비교 실패"), text)
+            show_message(self, tr("비교 실패"), text)
             return
         self._wt_diff = None
         self.diff_panel.show_text(text or tr(f"(차이 없음: {a} ↔ {b})"))
@@ -2607,7 +2658,7 @@ class MainWindow(QMainWindow):
             return
         ok, out = run_blocking(self, fn, title)   # gc·fsck 처럼 오래 걸리는 작업
         if not ok:
-            QMessageBox.critical(self, tr(f"{title} 실패"), out)
+            show_message(self, tr(f"{title} 실패"), out)
             return
         TextDialog(self, title, (out or "").strip() or tr("문제 없음")).exec()
 
@@ -2818,6 +2869,8 @@ class MainWindow(QMainWindow):
                 c = self.log_model.commit_at(rows[0]) if rows and self.client else None
                 if c and c.hash:
                     fn(c)
+                else:
+                    self.statusBar().showMessage(tr("그래프에서 커밋을 먼저 고르세요."), 4000)
             return run
 
         spec = [
@@ -2864,9 +2917,10 @@ class MainWindow(QMainWindow):
 
     def _merge_commit(self, c: Commit):
         # 그 커밋에 브랜치가 있으면 브랜치 이름으로 머지(머지 커밋 메시지가 읽기 좋게)
-        names = [n for n, k in _parse_refs(c.refs) if k in ("local", "remote")]
-        if names:
-            self._merge_ref(names[0], tr(f"'{names[0]}' 브랜치"))
+        names = [n for n in _parse_refs(c.refs) if n[1] in ("local", "remote")]
+        ref = next((r for r in self._refs if names and (r.name, r.kind) == names[0]), None)
+        if ref:
+            self._merge_ref(self._ref_arg(ref, self._refs), tr(f"'{ref.name}' 브랜치"))
         else:
             self._merge_ref(c.hash, tr(f"커밋 {c.short}"))
 
@@ -2900,7 +2954,7 @@ class MainWindow(QMainWindow):
             msg = self.client.squash_message()
             if msg and not self.commit_msg.toPlainText().strip():
                 self.commit_msg.setPlainText(msg)
-            if ok:
+            if ok and not self.client.unmerged():
                 self.statusBar().showMessage(
                     tr("스쿼시: 변경을 스테이지에 올렸습니다 — 작업 트리 행에서 메시지 확인 후 커밋하세요"), 6000)
 
@@ -2917,11 +2971,12 @@ class MainWindow(QMainWindow):
 
     def _edit_head_message(self, c: Commit):
         if c.hash != self.client.head_hash():
+            self.statusBar().showMessage(tr("마지막 커밋(HEAD)의 메시지만 고칠 수 있습니다."), 4000)
             return
-        msg, ok = QInputDialog.getMultiLineText(self, tr("커밋 메시지 수정"), tr("메시지:"),
-                                                self.client.commit_message(c.hash))
-        if ok and msg.strip():
-            self._do(lambda: self.client.amend_message(msg.strip()))
+        if self._read(lambda: (self.client.check_amend(),)) is None:
+            return
+        self._ask_message(tr("커밋 메시지 수정"), tr("메시지:"), self.client.commit_message(c.hash),
+                          lambda msg: self._do(lambda: self.client.amend_message(msg)))
 
     def _use_message(self, c: Commit):
         self.commit_msg.setPlainText(self.client.commit_message(c.hash))
@@ -2938,7 +2993,7 @@ class MainWindow(QMainWindow):
         try:
             path = self.client.format_patch(c.hash, out_dir)
         except GitError as e:
-            QMessageBox.critical(self, tr("패치 저장 실패"), str(e))
+            show_message(self, tr("패치 저장 실패"), str(e))
             return
         self.statusBar().showMessage(tr(f"패치 저장: {path}"), 5000)
 
@@ -2960,7 +3015,7 @@ class MainWindow(QMainWindow):
         try:
             commits = self.client.commits_between(base_hash)
         except GitError as e:
-            QMessageBox.critical(self, tr("오류"), str(e))
+            show_message(self, tr("오류"), str(e))
             return
         if not commits:
             QMessageBox.information(self, tr("안내"), tr("이 커밋 이후 리베이스할 커밋이 없습니다."))
