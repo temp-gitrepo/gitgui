@@ -33,7 +33,11 @@ if os.name == "nt":
 
 # 사용자의 git 설정이 출력을 바꾸면 화면이 잘못 읽는다(색 문자, a/ b/ 없는 경로, 서명 확인 글). 늘 같은 모양으로 받는다.
 _GIT = ["git"]
-for _opt in ("core.quotepath=false", "color.ui=false", "color.diff=false", "log.showSignature=false"):
+for _opt in ("core.quotepath=false", "color.ui=false", "color.diff=false", "log.showSignature=false",
+             # 옛 안내대로 cp949 로 둔 PC 에서는 메시지가 깨져 읽히고, 그대로 수정(amend)하면 깨진 글이 저장된다
+             "i18n.logOutputEncoding=UTF-8", "i18n.commitEncoding=UTF-8",
+             "log.showRoot=true", "log.diffMerges=separate",        # 첫 커밋·머지 커밋의 변경이 빈 칸으로 나온다
+             "status.renames=true", "diff.renames=true"):           # copies 면 복사본을 내릴 때 원본까지 내려간다
     _GIT += ["-c", _opt]
 _DIFF_OPTS = ["--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
 
@@ -979,7 +983,7 @@ class GitClient:
             if rev:
                 return ours, tr(f"'{self._branch_of(rev)}' 의 파일 ({head.split('_')[0].lower()} 대상)")
         # 스태시: 충돌의 theirs(:3) 와 같은 내용을 가진 stash 를 찾아 보관한 브랜치를 알려 준다
-        entry = [ln.split() for ln in self._run("ls-files", "-u", "--", path, check=False).splitlines()]
+        entry = [ln.split() for ln in self._on_paths(["ls-files", "-u"], [path], check=False).splitlines()]
         blob = next((e[1] for e in entry if e[2] == "3"), "")
         for line in self._run("stash", "list", "--format=%gd%x09%gs", check=False).splitlines():
             ref, _, subject = line.partition("\t")
@@ -1084,8 +1088,10 @@ class GitClient:
             return head.decode("utf-8", "replace") + (mark + body).decode(enc, "replace").replace("\r\n", "\n")
         return self._mixed_text("--literal-pathspecs", "show", *_DIFF_OPTS, "-m", "--first-parent", *paths)
 
-    def apply_patch(self, patch_text: str, cached: bool = False, reverse: bool = False):
+    def apply_patch(self, patch_text: str, cached: bool = False, reverse: bool = False, path: str = None):
         """단일 헝크 패치 적용(헝크 단위 스테이지/언스테이지/되돌리기).
+
+        path: 그 파일. 이름만 등록한 새 파일(git add -N)은 등록을 풀어야 헝크를 스테이지할 수 있다.
 
         text=True 서브프로세스는 Windows 에서 stdin 에 쓰는 '\\n'을 '\\r\\n'으로
         바꿔버려 패치의 컨텍스트 라인이 깨진다. 그래서 바이트로 직접 넘긴다.
@@ -1101,12 +1107,17 @@ class GitClient:
         cmd = [*_GIT, *args]
         head, mark, body = patch_text.partition("\n@@")    # 머리글은 utf-8, 본문은 파일의 인코딩
         data = head.encode("utf-8", "surrogateescape") + (mark + body).encode(self._diff_encoding)
+        named = cached and not reverse and path in self._name_only()
+        if named:
+            self.unstage([path])
         proc = subprocess.run(
             cmd, cwd=self.workdir, input=data, env=_git_env(),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=_NO_WINDOW,
         )
         if proc.returncode != 0:
+            if named:
+                self._on_paths(["add", "-N"], [path])
             raise GitError(args, proc.returncode,
                            proc.stdout.decode("utf-8", "replace"),
                            proc.stderr.decode("utf-8", "replace"))
@@ -1144,22 +1155,30 @@ class GitClient:
         except GitError:
             self._on_paths(["reset", "--quiet", "HEAD"], paths)
 
+    def _name_only(self) -> set:
+        """이름만 등록한 새 파일(git add -N). 내용은 git 에 없어 restore 하면 파일이 비워진다."""
+        return set(filter(None, self._run("diff", "--name-only", "-z", "--diff-filter=A", check=False).split("\0")))
+
     def discard(self, paths):
         """워킹트리 변경 되돌리기 (untracked 는 삭제)."""
         paths = list(paths)
         conflicted = set(self.unmerged())
         self._on_paths(["reset", "-q"], [p for p in paths if p in conflicted])   # 충돌 상태는 먼저 풀어야 되돌릴 수 있다
-        tracked = set(self._run("ls-files", "-z").split("\0"))
-        for p in paths:
-            if p in tracked:
-                continue
+        tracked = set(self._run("ls-files", "-z").split("\0")) - self._name_only()
+        new = [p for p in paths if p not in tracked]
+        for p in new:       # 지우기 전에 모두 확인한다
             full = os.path.join(self.workdir, p.rstrip("/"))
             if os.path.isdir(full) and not os.path.islink(full) \
                     and any(".git" in dirs + files for _cur, dirs, files in os.walk(full)):
                 raise GitError(["discard"], 1, "", tr(f"안에 다른 git 저장소가 있어 지우지 않았습니다: {p}"))
-            self.delete_files([p.rstrip("/")])
+        self.delete_files(new)
         restore = [p for p in paths if p in tracked]
         if restore:
+            subs = [line.split("\t", 1)[1] for line in self._on_paths(["ls-files", "-s", "-z"], restore).split("\0")
+                    if line.startswith("160000 ")]
+            if subs:        # git restore 는 서브모듈을 건드리지 않고 성공으로 끝낸다
+                self.notice = tr("서브모듈은 되돌리지 않았습니다. 안쪽 변경은 그 서브모듈을 열어 되돌리고, 기록된 커밋으로 돌리려면 "
+                                 "'서브모듈 모두 초기화/업데이트'를 쓰세요.") + "\n\n" + "\n".join(subs)
             try:
                 self._on_paths(["restore"], restore)
             except GitError:
@@ -1221,7 +1240,8 @@ class GitClient:
         return self._run("gc")
 
     def fsck(self) -> str:
-        return self._run("fsck", "--no-progress", check=False)
+        # 손상 내용은 오류 출력으로도 나온다. 표준 출력만 보면 "문제 없음" 으로 잘못 알린다
+        return self._run_streaming("fsck", "--no-progress", check=False, cancelable=False)
 
     # commit.cleanup=strip 설정이면 "#1234 수정" 처럼 # 로 시작하는 줄을 git 이 주석으로 보고 지운다
     _AS_TYPED = ["--cleanup=whitespace"]
@@ -1241,7 +1261,7 @@ class GitClient:
 
     def files_to_delete(self, paths) -> tuple:
         """paths 를 지울 때 영구히 사라지는 것: (git 이 모르는 새 파일·폴더, 그 안에 섞인 무시 파일)."""
-        tracked = set(self._run("ls-files", "-z").split("\0"))
+        tracked = set(self._run("ls-files", "-z").split("\0")) - self._name_only()
         new = [p for p in paths if p not in tracked]
         if not new:
             return [], []
@@ -1264,12 +1284,14 @@ class GitClient:
 
     def delete_files(self, paths):
         """작업 폴더에서 파일(폴더면 통째로)을 디스크에서 지운다. 추적 중이던 파일은 '삭제됨' 변경으로 남는다."""
+        named = self._name_only().intersection(paths)
         for p in paths:
             full = os.path.join(self.workdir, p.rstrip("/"))
             if os.path.isdir(full) and not os.path.islink(full):   # 폴더 링크는 링크만 지운다
                 shutil.rmtree(full, onerror=_remove_readonly)
             elif os.path.lexists(full):
                 os.remove(full)
+        self.unstage(named)     # 등록한 이름도 지운다. 남기면 빈 파일이 지워진 것처럼 보인다
 
     def ignore(self, patterns) -> list:
         """.gitignore 맨 끝에 패턴을 덧붙인다(이미 있는 줄은 건너뜀). 새로 넣은 패턴 목록을 돌려준다."""
@@ -1319,13 +1341,13 @@ class GitClient:
         반환값: 손대야 할 충돌이 남았는지. 보관본은 stash 목록에 그대로 둔다."""
         restored = []
         for path in self.unmerged():
-            if not self._run("diff", "--numstat", "HEAD", stash, "--", path, check=False).startswith("-\t-"):
+            if not self._on_paths(["diff", "--numstat", "HEAD", stash], [path], check=False).startswith("-\t-"):
                 continue
             try:
-                self._run("checkout", "--theirs", "--", path)
+                self._on_paths(["checkout", "--theirs"], [path])
             except GitError:        # 한쪽에서 지운 파일 등은 사람이 고른다
                 continue
-            self._run("reset", "-q", "--", path)
+            self._on_paths(["reset", "-q"], [path])
             restored.append(path)
         if restored:
             self.notice = tr("바이너리 파일은 합칠 수 없어 작업하던 내 파일을 그대로 두었습니다. 지금 브랜치의 파일이 필요하면 "
@@ -1418,9 +1440,32 @@ class GitClient:
         """커밋 하나를 .patch 파일로 저장하고 만든 파일 경로를 돌려준다."""
         return self._run("format-patch", "-1", "--no-cover-letter", commit_hash, "-o", out_dir).strip()
 
+    def _recover_autostash(self) -> bool:
+        """git 2.24 등은 시작하자마자 거부된 리베이스에서 자동 보관한 변경을 되돌리지 않는다. 변경은 사라져 보이고
+        '중단'도 실패한다. 보관본을 stash 목록에 넣고(되돌리지 못해도 남는다) 멈춘 표시를 지운 뒤 꺼낸다."""
+        for name in ("rebase-apply", "rebase-merge"):
+            folder = os.path.join(self._git_dir(), name)
+            saved = os.path.join(folder, "autostash")
+            if not os.path.exists(saved) or os.path.exists(os.path.join(folder, "head-name")):
+                continue
+            with open(saved, encoding="ascii") as f:
+                self._run("stash", "store", "-m", "autostash", f.read().strip())
+            shutil.rmtree(folder, onerror=_remove_readonly)
+            try:
+                self._run("stash", "pop", "--index")
+            except GitError:
+                if not self.unmerged():
+                    self._run("stash", "pop", check=False)
+            return True
+        return False
+
     def rebase(self, upstream: str):
         args = ["-c", "rebase.autoStash=true", "rebase", self._branch_first(upstream)]
-        out = self._run(*args)
+        try:
+            out = self._run(*args)
+        except GitError:
+            self._recover_autostash()
+            raise
         self._after_autostash(args)
         return out
 
@@ -1516,6 +1561,8 @@ class GitClient:
         return ""
 
     def operation_abort(self, op: str) -> str:
+        if op == "rebase" and self._recover_autostash():     # 터미널에서 거부된 리베이스가 남긴 상태
+            return ""
         return self._run(op, "--abort")
 
     def _mainline(self, commit_hash: str) -> list:
@@ -1655,7 +1702,11 @@ class GitClient:
             # 인자 없는 rebase 는 pull 처럼 업스트림과 fork-point 를 쓴다
             args = [*config, "rebase"] if mode == "rebase" else \
                 [*config, "merge", "--progress", *self.PULL_MODES[mode][1:], "@{upstream}"]
-        out = self._run_streaming(*args, on_progress=on_progress, cancelable=False)
+        try:
+            out = self._run_streaming(*args, on_progress=on_progress, cancelable=False)
+        except GitError:
+            self._recover_autostash()
+            raise
         self._after_autostash(args)
         return out
 

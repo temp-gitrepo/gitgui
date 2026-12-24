@@ -40,6 +40,11 @@ def amp(text: str) -> str:
     return text.replace("&", "&&")
 
 
+def editor_text(editor: QPlainTextEdit) -> str:
+    """편집 창의 글. toPlainText 는 줄바꿈 없는 공백(U+00A0)을 보통 공백으로 바꿔, 고치지 않은 줄까지 달라진다."""
+    return editor.document().toRawText().replace("\u2029", "\n").replace("\u2028", "\n")
+
+
 def status_icon(code: str, size: int = 14) -> QIcon:
     """파일 상태 한 글자 코드를 색 배지 아이콘으로: 목록 텍스트("수정"/"추가" 등)를
     그대로 두고 아이콘만 덧붙여 한눈에 구분되게 한다(가시성 보강)."""
@@ -1128,7 +1133,7 @@ class GitignoreDialog(QDialog):
         lay.addWidget(buttons)
 
     def text(self) -> str:
-        return self.editor.toPlainText()
+        return editor_text(self.editor)
 
 
 def _ok_cancel(dlg: QDialog, lay) -> QDialogButtonBox:
@@ -1491,7 +1496,7 @@ class ConflictResolveDialog(QDialog):
         name = self.save_encoding()
         if name:
             try:
-                self.editor.toPlainText().encode(name)
+                editor_text(self.editor).encode(name)
             except UnicodeError:     # 창을 닫은 뒤에 실패하면 고친 내용이 사라진다
                 QMessageBox.warning(self, tr("저장 인코딩"), tr(
                     f"{encoding_name(name)} 로는 저장할 수 없는 글자가 있습니다. 저장 인코딩을 UTF-8 로 바꾸거나 그 글자를 고치세요."))
@@ -1518,7 +1523,7 @@ class ConflictResolveDialog(QDialog):
         return w
 
     def resolved_text(self) -> str:
-        return self.editor.toPlainText()
+        return editor_text(self.editor)
 
 
 class RemoteManagerDialog(QDialog):
@@ -1580,9 +1585,11 @@ class RemoteManagerDialog(QDialog):
 
     def _add(self):
         name, ok = QInputDialog.getText(self, tr("원격 추가"), tr("이름:"))
+        name = name.strip()
         if not ok or not name:
             return
         url, ok = QInputDialog.getText(self, tr("원격 추가"), "URL:")
+        url = url.strip()
         if not ok or not url:
             return
         self._run(lambda: self.client.remote_add(name, url))
@@ -1600,6 +1607,7 @@ class RemoteManagerDialog(QDialog):
         if not name:
             return
         new, ok = QInputDialog.getText(self, tr("이름 변경"), tr("새 이름:"), text=name)
+        new = new.strip()
         if not ok or not new or new == name:
             return
         self._run(lambda: self.client.remote_rename(name, new))
@@ -1610,6 +1618,7 @@ class RemoteManagerDialog(QDialog):
             return
         cur_url = self.table.item(self.table.currentRow(), 1).text()
         url, ok = QInputDialog.getText(self, tr("URL 변경"), tr("새 URL:"), text=cur_url)
+        url = url.strip()
         if not ok or not url:
             return
         self._run(lambda: self.client.remote_set_url(name, url))

@@ -586,4 +586,8 @@ EN.update({
     "정보": "About",
     "GitGui 정보": "About GitGui",
     "개인용 Git UI": "A personal Git UI",
+    "{} (태그)": "{} (tag)",
+    "작업 폴더에 없는 파일입니다: {}": "This file is not in the working folder: {}",
+    "서브모듈은 되돌리지 않았습니다. 안쪽 변경은 그 서브모듈을 열어 되돌리고, 기록된 커밋으로 돌리려면 '서브모듈 모두 초기화/업데이트'를 쓰세요.":
+        "Submodules were not discarded. Open the submodule to discard changes inside it, or use 'Init/update all submodules' to go back to the recorded commit.",
 })

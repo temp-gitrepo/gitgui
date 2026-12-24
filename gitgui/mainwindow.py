@@ -1766,7 +1766,7 @@ class MainWindow(QMainWindow):
         client = self.client
         flags = {"stage": {"cached": True}, "unstage": {"cached": True, "reverse": True},
                  "discard": {"reverse": True}}[action]
-        ok, msg = run_blocking(self, lambda: client.apply_patch(patch, **flags), tr("헝크 적용 중"))
+        ok, msg = run_blocking(self, lambda: client.apply_patch(patch, path=path, **flags), tr("헝크 적용 중"))
         if not ok:
             QMessageBox.critical(self, tr("헝크 적용 실패"), msg)
         self.refresh()
@@ -1823,7 +1823,11 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
         for p in paths:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.join(self.client.workdir, p)))
+            full = os.path.join(self.client.workdir, p)
+            if not os.path.lexists(full):       # 지운 파일이나 옛 커밋에만 있는 파일
+                self.statusBar().showMessage(tr(f"작업 폴더에 없는 파일입니다: {p}"), 5000)
+                continue
+            QDesktopServices.openUrl(QUrl.fromLocalFile(full))
 
     def _reveal_file(self, path: str):
         """파일 관리자에서 그 파일이 든 폴더를 연다(윈도우·맥은 파일을 골라 줌)."""
@@ -2557,13 +2561,18 @@ class MainWindow(QMainWindow):
     def _compare_refs(self):
         if not self.client:
             return
-        names = self._ref_names("local", "remote", "tag")
-        names = ["HEAD"] + names if names else []     # 커밋이 없으면 HEAD 도 비교할 수 없다
+        refs = {}       # 화면 이름 -> 전체 이름. 브랜치와 태그의 이름이 같으면 짧은 이름은 늘 태그를 뜻한다
+        for r in self._read(self.client.refs) or []:
+            longer = tr(f"{r.name} (태그)") if r.kind == "tag" else tr(f"{r.name} (원격)")
+            refs[longer if r.name in refs else r.name] = r.full
+        if refs:
+            refs = {"HEAD": "HEAD", **refs}     # 커밋이 없으면 HEAD 도 비교할 수 없다
+        names = list(refs)
         a = self._pick(tr("비교"), tr("기준(왼쪽):"), names)
         b = a and self._pick(tr("비교"), tr(f"'{a}' 와 비교할 대상(오른쪽):"), names)
         if not b:
             return
-        ok, text = run_blocking(self, lambda: self.client.diff_refs(a, b), tr(f"비교 — {a} ↔ {b}"))
+        ok, text = run_blocking(self, lambda: self.client.diff_refs(refs[a], refs[b]), tr(f"비교 — {a} ↔ {b}"))
         if not ok:
             QMessageBox.critical(self, tr("비교 실패"), text)
             return
