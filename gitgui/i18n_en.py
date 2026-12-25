@@ -88,7 +88,7 @@ EN = {
     "정말 Push 하시겠습니까?\n({} → {}/{})": "Really Push?\n({} → {}/{})",
     "업스트림": "Upstream",
     "분리된 HEAD 에는 업스트림을 걸 수 없습니다. 브랜치를 먼저 체크아웃하세요.": "A detached HEAD cannot have an upstream. Check out a branch first.",
-    "작업이 끝난 뒤에 닫으세요.": "Close after the running task finishes.",
+    "작업이 끝나면 닫습니다.": "Closing when the running task finishes.",
     "정말 삭제": "Really delete",
     "정말 삭제할까요? {}개 항목이 디스크에서 영구히 지워지며 되살릴 수 없습니다.": "Really delete? {} item(s) will be permanently removed from disk and cannot be recovered.",
     "받으면 git 이 모르는 내 파일이 덮어써져서 멈췄습니다. 파일을 옮긴 뒤 다시 하세요.": "Stopped: pulling would overwrite your files that git does not track. Move them and try again.",

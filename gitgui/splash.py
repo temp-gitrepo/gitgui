@@ -45,11 +45,14 @@ class Splash(QWidget):
         lay.addWidget(self.percent)
         self.setFixedWidth(380)
 
-    def set(self, percent: int, text: str):
+    def set(self, percent: int, text: str, events: bool = True):
         self.bar.setValue(max(self.bar.value(), percent))   # 진행률은 뒤로 가지 않는다
         self.percent.setText(f"{self.bar.value()}%")
         self.text.setText(self.fontMetrics().elidedText(text, Qt.ElideMiddle, 310))
-        QApplication.processEvents()
+        if events:
+            QApplication.processEvents()
+        else:
+            self.repaint()
 
 
 def show() -> Splash:
@@ -95,7 +98,9 @@ def note(text: str):
 def close():
     global active
     if active:
-        active.set(100, tr("준비 완료"))
+        # 여기서 이벤트를 처리하면 안 된다. app.exec() 전이라, 이때 창이 닫히면 "끝내라"는 알림이 버려져
+        # 창 없는 프로그램이 계속 남는다.
+        active.set(100, tr("준비 완료"), events=False)
         active.close()
         active.deleteLater()
         active = None

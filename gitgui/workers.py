@@ -12,15 +12,25 @@ import sys
 import threading
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QThread, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMainWindow
 
 from . import crashlog, splash
 from .gitclient import Cancelled, GitClient, GitError, error_text
 from .i18n import tr
 
 
+_waiting = 0      # 끝나지 않은 run_blocking 의 수(겹칠 수 있다)
+
+
+def busy(parent) -> bool:
+    """parent 의 작업이 돌고 있거나, 작업을 기다리던 코드가 아직 마무리 중인가."""
+    return _waiting > 0 or any(t.isRunning() for t in parent.findChildren(QThread))
+
+
 class _InputBlock(QObject):
-    """진행 팝업이 뜨기 전(0.3초) 동안의 클릭·키·닫기를 버린다. 그 틈에 다른 git 작업이 겹치지 않게."""
+    """진행 팝업이 뜨기 전(0.3초) 동안의 클릭·키·닫기를 버린다. 그 틈에 다른 git 작업이 겹치지 않게.
+
+    메인 창 닫기는 버리지 않는다. 메인 창의 closeEvent 가 작업이 끝나기를 기다렸다가 닫는다."""
 
     _BLOCKED = {QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.KeyPress, QEvent.Shortcut,
                 QEvent.ShortcutOverride, QEvent.ContextMenu, QEvent.Drop, QEvent.Close}
@@ -31,6 +41,8 @@ class _InputBlock(QObject):
         if e.type() == QEvent.ShortcutOverride:
             e.accept()      # 단축키로 넘어가지 않게
         elif e.type() == QEvent.Close:
+            if obj.isWindowType() or isinstance(obj, QMainWindow):   # QWindow 는 이 이벤트를 자기 위젯에 넘긴다
+                return False
             e.ignore()
         return True
 
@@ -154,8 +166,17 @@ def run_blocking(parent, fn, label, *, delay_ms=300, cancelable=False,
       둘 다 아니면 진행 상태 칸에 지금 실행 중인 git 명령을 보여준다(show_command).
     fn 은 백그라운드 스레드에서 돌므로 화면 위젯을 건드리면 안 된다.
     """
+    global _waiting
     from .widgets import ProgressDialog
 
+    _waiting += 1
+    try:
+        return _run_blocking(ProgressDialog, parent, fn, label, delay_ms, cancelable, use_step, use_line, show_command)
+    finally:
+        _waiting -= 1
+
+
+def _run_blocking(ProgressDialog, parent, fn, label, delay_ms, cancelable, use_step, use_line, show_command):
     dlg = ProgressDialog(parent, label, cancelable=cancelable, modal=True,
                          status_provider=(lambda: GitClient.last_command)
                          if show_command and not (use_step or use_line) else None)

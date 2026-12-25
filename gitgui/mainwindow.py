@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QIcon,
                            QKeySequence, QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
@@ -35,7 +35,7 @@ from .widgets import (CheckListDialog, CheckoutDialog, CloneDialog, ConflictReso
                       ProgressDialog, RemoteManagerDialog, RepoListWidget, RepoSettingsDialog, TextDialog,
                       WorktreeAddDialog, _parse_refs, action_icon, amp, avatar_pixmap,
                       REPO_CURRENT_ROLE, LogView, show_message)
-from .workers import run_async, run_blocking
+from .workers import busy, run_async, run_blocking
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +54,7 @@ class MainWindow(QMainWindow):
         self._shown_stashes: dict = {}   # 화면에 보인 stash 번호 -> 커밋 해시
         self._stashes = (None, [])       # (저장소, 새로고침 때 읽은 stash 목록) — 펼침 메뉴가 git 을 부르지 않게
         self._diff_request = 0           # 작업 트리 diff 요청 번호(늦게 끝난 앞 요청을 버린다)
+        self._restarting = False         # 닫은 뒤 다시 띄울지
         self._current_op: str = ""   # 진행 중인 merge/rebase/cherry-pick ("" 면 없음)
 
         self._apply_theme(self.settings.value("theme", "light"))
@@ -92,7 +93,12 @@ class MainWindow(QMainWindow):
             self._restart()
 
     def _restart(self):
-        """같은 인자로 프로그램을 다시 띄우고 지금 창을 닫는다.
+        """창을 닫고 다시 띄운다. 작업 기다리기와 화면 배치 저장은 closeEvent 한 곳에서 한다."""
+        self._restarting = True
+        self.close()
+
+    def _relaunch(self):
+        """같은 인자로 프로그램을 다시 띄우고 지금 프로그램을 끝낸다.
 
         우분투 실행 스크립트(chroot)가 GITGUI_RESTART_EXIT 를 켜 두면 직접 띄우지 않고 종료 코드 75 로 끝낸다.
         스크립트가 그 코드를 보고 앱을 다시 띄운다. 직접 띄우면 스크립트가 옛 프로세스 종료를 앱 종료로
@@ -3102,10 +3108,14 @@ class MainWindow(QMainWindow):
             self._set(f"layout/{key}", widget.saveState())
 
     def closeEvent(self, e):
-        if any(t.isRunning() for t in self.findChildren(QThread)):   # 끊으면 git 이 중간에 멈춘다
-            self.statusBar().showMessage(tr("작업이 끝난 뒤에 닫으세요."), 5000)
+        if busy(self) or QApplication.activeModalWidget():   # 끊으면 git 이 중간에 멈춘다. 끝나는 대로 닫는다
+            self.statusBar().showMessage(tr("작업이 끝나면 닫습니다."))
             e.ignore()
+            QTimer.singleShot(100, self.close)
             return
         self._set("geometry", self.saveGeometry())
         self._save_layout()
         super().closeEvent(e)
+        if self._restarting:
+            self._restarting = False
+            self._relaunch()
