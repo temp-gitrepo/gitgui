@@ -8,12 +8,14 @@
 """
 from __future__ import annotations
 
+import sys
 import threading
 
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
-from . import splash
+from . import crashlog, splash
+from .gitclient import Cancelled, GitClient, GitError, error_text
 from .i18n import tr
 
 
@@ -62,8 +64,11 @@ class GitTask(QObject):
                 kw["is_cancelled"] = self._cancel.is_set
             out = self._fn(*self._args, **kw)
             self.finished.emit(True, "" if out is None else out)
-        except Exception as e:   # GitError, Cancelled 포함
-            self.finished.emit(False, str(e))
+        except (GitError, Cancelled, OSError) as e:
+            self.finished.emit(False, error_text(e))
+        except Exception as e:      # 앱의 잘못. 기록에 남겨야 원인을 찾는다
+            crashlog.log_exception(*sys.exc_info(), context="GitTask")
+            self.finished.emit(False, tr("예상치 못한 오류가 발생했습니다(로그에 남겼습니다):") + f"\n\n{type(e).__name__}: {e}")
 
 
 class _Cleanup(QObject):
@@ -149,7 +154,6 @@ def run_blocking(parent, fn, label, *, delay_ms=300, cancelable=False,
       둘 다 아니면 진행 상태 칸에 지금 실행 중인 git 명령을 보여준다(show_command).
     fn 은 백그라운드 스레드에서 돌므로 화면 위젯을 건드리면 안 된다.
     """
-    from .gitclient import GitClient
     from .widgets import ProgressDialog
 
     dlg = ProgressDialog(parent, label, cancelable=cancelable, modal=True,

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
 
 from .i18n import tr
 from . import theme
-from .gitclient import ENCODINGS, GitError
+from .gitclient import ENCODINGS
 
 # 파일 상태 코드 -> (배경색, 기호). +(추가)/−(삭제)처럼 기호로도 구분되게 한다.
 _FILE_STATUS_STYLE = {
@@ -1485,12 +1485,11 @@ class ConflictResolveDialog(QDialog):
             self._read_combo.setCurrentIndex(self._read_index)
             return
         name = self._read_combo.itemData(index)
-        try:
-            versions, merged = self._enc["reload"](name)
-        except OSError as e:
-            QMessageBox.critical(self, tr("오류"), str(e))
+        got = self._enc["reload"](name)
+        if got is None:         # 읽지 못했다(까닭은 이미 알렸다)
             self._read_combo.setCurrentIndex(self._read_index)
             return
+        versions, merged = got
         self._read_index = index
         for pane, key in zip(self._panes, ("base", "ours", "theirs")):
             pane.findChild(QPlainTextEdit).setPlainText(versions[key] or tr("(없음 — 추가/삭제된 쪽)"))
@@ -1572,13 +1571,14 @@ class RemoteManagerDialog(QDialog):
         self._reload()
 
     def _reload(self):
+        from .workers import run_blocking
         picked = max(0, self.table.currentRow())
+        ok, remotes = run_blocking(self, lambda: [(n, self.client.remote_url(n)) for n in self.client.remotes()], tr("원격 관리"))
+        if not ok:
+            show_message(self, tr("git 오류"), remotes)
+            return
         self.table.setRowCount(0)
-        for name in self.client.remotes():
-            try:
-                url = self.client.remote_url(name)
-            except GitError:
-                url = ""
+        for name, url in remotes:
             row = self.table.rowCount()
             self.table.insertRow(row)
             self.table.setItem(row, 0, QTableWidgetItem(name))

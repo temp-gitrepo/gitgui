@@ -203,6 +203,15 @@ gitgui/
   widgets.py          DiffPanel(나란히 보기 diff) · GraphDelegate(그래프 컬럼 페인팅)
   workers.py          fetch/pull/push 등 비동기 실행 헬퍼
   mainwindow.py       레이아웃 · 액션 · 이벤트 배선
+tests/check_matrix.py 같은 작업을 조건만 바꿔 돌려 결과가 달라지는 조건을 찾는 시험
 ```
+
+`gitclient.py` 나 화면 코드를 고치면 커밋하기 전에 시험을 돌린다. 임시 폴더만 쓴다.
+
+| 명령 | 확인하는 것 | 걸리는 시간 |
+|---|---|---|
+| `python tests/check_matrix.py code` | 화면을 멈추게 하는 git 호출, 영어 사전에 없는 문구 | 1초 |
+| `python tests/check_matrix.py names` | 이상한 파일·브랜치·폴더 이름, 이름이 같은 태그·브랜치 | 우분투 2분, 윈도우 1시간 |
+| `python tests/check_matrix.py config` | 모든 git 설정을 하나씩 | 우분투 15분 |
 
 git 명령 문자열은 전부 `gitclient.py` 안에만 있다. 동작을 바꾸고 싶으면 거기만 보면 된다.

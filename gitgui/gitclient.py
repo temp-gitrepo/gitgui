@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import codecs
+import errno
 import os
 import queue
 import re
@@ -39,7 +40,7 @@ for _opt in ("core.quotepath=false", "color.ui=false", "color.diff=false", "log.
              "i18n.logOutputEncoding=UTF-8", "i18n.commitEncoding=UTF-8",
              "log.showRoot=true", "log.diffMerges=separate",        # 첫 커밋·머지 커밋의 변경이 빈 칸으로 나온다
              "status.renames=true", "diff.renames=true",            # copies 면 복사본을 내릴 때 원본까지 내려간다
-             "commit.cleanup=whitespace"):    # strip 이면 "#1234 수정" 처럼 # 로 시작하는 줄이 커밋·체리픽·리베이스에서 지워진다
+             "blame.coloring=none", "commit.cleanup=whitespace"):    # strip 이면 "#1234 수정" 처럼 # 로 시작하는 줄이 커밋·체리픽·리베이스에서 지워진다
     _GIT += ["-c", _opt]
 _DIFF_OPTS = ["--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
 
@@ -48,14 +49,16 @@ _REC = "\x1e"    # 레코드 구분자
 
 
 class GitError(RuntimeError):
-    """git 명령이 0이 아닌 종료코드를 냈을 때."""
+    """git 명령이 0이 아닌 종료코드를 냈을 때. from_git=True: git 이 낸 글이라 앞에 우리말 안내를 붙인다."""
 
-    def __init__(self, args, returncode, stdout, stderr):
+    def __init__(self, args, returncode, stdout, stderr, from_git=False):
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
-        msg = stderr.strip() or stdout.strip() or tr(f"git {' '.join(args)} 실패 (코드 {returncode})")
-        super().__init__(msg)
+        msg = stderr.strip() or stdout.strip()      # 오류를 표준 출력으로 내는 명령도 있다
+        if from_git:
+            msg = _with_hint(msg)
+        super().__init__(msg or tr(f"git {' '.join(args)} 실패 (코드 {returncode})"))
 
 
 @dataclass
@@ -88,7 +91,7 @@ class FileChange:
 
 
 def _with_hint(err: str) -> str:
-    """git 의 영어 오류만으로는 할 일을 알기 어려운 것은 앞에 적는다(번역된 git 이면 원문만 보인다)."""
+    """git 의 영어 오류 앞에 까닭과 할 일을 적는다. 표에 없는 오류에도 안내 한 줄은 꼭 붙는다."""
     hints = (
         (r"terminal prompts disabled|could not read (Username|Password)",
          tr("원격 저장소에 로그인이 필요합니다. 터미널에서 한 번 로그인해 자격 증명을 저장한 뒤 다시 하세요.")),
@@ -127,7 +130,7 @@ def _with_hint(err: str) -> str:
         (r"needs merge|: unmerged \(|resolve your current index|middle of a merge|unmerged files|not concluded your|"
          r"already a rebase-\w+ directory|is being rebased|is already in progress",
          tr("해결하지 않은 충돌이나 끝내지 않은 작업이 있습니다. '충돌 해결…'로 처리한 뒤 '계속'을 누르거나 '중단'을 누르고 다시 하세요.")),
-        (r"nothing( yet)? to amend|object name:? '?HEAD|resolve 'HEAD'|argument 'HEAD|does not have any commits yet",
+        (r"nothing( yet)? to amend|object name:? '?HEAD|resolve 'HEAD'|argument 'HEAD\S*': unknown|does not have any commits yet",
          tr("아직 커밋이 없습니다. 첫 커밋을 한 뒤에 다시 하세요.")),
         (r"nothing (added )?to commit|no changes added to commit",
          tr("커밋할 변경이 없습니다. 파일을 스테이지에 올린 뒤 다시 하세요.")),
@@ -135,6 +138,11 @@ def _with_hint(err: str) -> str:
          tr("스테이지 기록 파일(.git/index)이 깨졌습니다. 터미널에서 그 파일을 지운 뒤 git reset 을 하세요. 작업 파일은 그대로 남습니다.")),
         (r"(external|clean|smudge) filter '?.* failed|'git-lfs' was not found",
          tr("이 저장소가 파일을 바꿀 때 쓰는 프로그램(보통 Git LFS)이 없거나 실패했습니다. git-lfs 를 설치한 뒤 다시 하세요.")),
+        (r"is not fully merged",
+         tr("아직 합치지 않은 커밋이 있는 브랜치입니다. 지우면 그 커밋을 찾기 어려워집니다.")),
+        (r"bad (boolean |numeric )?config|bad config line|bad grep\.|invalid color value|(unable|failed) to parse '|"
+         r"invalid value (for )?'|invalid mode for object creation|Could not find merge strategy|for submodule\.\w+ is not recog",
+         tr("git 설정에 이 git 이 읽지 못하는 값이 있습니다. 저장소 메뉴의 'Git 설정 파일 편집'에서 아래 이름의 설정을 고치거나 지우세요.")),
         (r"has no upstream information", tr("업스트림이 정해지지 않은 브랜치입니다.")),
         (r"[Nn]ot a valid object name|not something we can merge|unknown revision|invalid reference|(branch|tag) '.*' not found",
          tr("그런 브랜치·태그·커밋이 없습니다. 이름을 확인하고 새로고침(F5)한 뒤 다시 하세요.")),
@@ -166,14 +174,31 @@ def _with_hint(err: str) -> str:
         (r"cannot lock ref .* exists; cannot create",
          tr("이름이 겹쳐 만들 수 없습니다. 'a' 가 있으면 'a/b' 를 만들 수 없고, 반대도 같습니다.")),
     )
-    hint = next((h for pattern, h in hints if re.search(pattern, err)), "")
-    return hint + "\n\n" + err.strip() if hint else err
+    if not err.strip():
+        return ""
+    return next((h for pattern, h in hints if re.search(pattern, err)),
+                tr("git 이 이 작업을 하지 못했습니다. 까닭은 아래에 있는 git 의 글에 있습니다.")) + "\n\n" + err.strip()
+
+
+def error_text(e: BaseException) -> str:
+    """화면에 보일 오류 글. 파일 오류(OSError)는 영어로만 나오므로 앞에 까닭을 적는다."""
+    if not isinstance(e, OSError):
+        return str(e)
+    known = {errno.EACCES: tr("권한이 없거나 다른 프로그램이 쓰고 있는 파일입니다."),
+             errno.ENOENT: tr("파일이나 폴더가 없습니다. 그 사이에 지웠거나 옮겼을 수 있습니다."),
+             errno.ENOSPC: tr("디스크에 남은 공간이 없습니다."),
+             errno.EROFS: tr("읽기만 할 수 있는 디스크입니다.")}
+    known[errno.EPERM] = known[errno.EACCES]
+    return known.get(e.errno, tr("파일을 읽거나 쓰지 못했습니다.")) + f"\n\n{e}"
 
 
 def _git_env() -> dict:
     """git 을 부를 때의 환경. 화면 앱에는 편집기를 띄울 터미널이 없으므로 git 이 편집기를 열면 그대로 통과시킨다
     (없으면 cherry-pick·rebase 계속, squash 가 실패하거나 멈춘다)."""
-    env = dict(os.environ, GIT_EDITOR="true", GIT_MERGE_AUTOEDIT="no")
+    env = dict(os.environ, GIT_EDITOR="true", GIT_MERGE_AUTOEDIT="no", LC_MESSAGES="C")
+    # LC_MESSAGES: git 의 글이 번역되면 안내 표(_with_hint)와 맞지 않는다. LC_ALL 이 있으면 이 값이 무시되므로 풀어 적는다
+    if env.get("LC_ALL"):
+        env["LANG"] = env["LC_CTYPE"] = env.pop("LC_ALL")
     if os.name == "nt":     # 콘솔 창이 숨어 있어 아이디·암호를 물으면 끝없이 기다린다(로그인 창을 띄우는 도우미는 그대로 동작)
         env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -346,6 +371,41 @@ class Ref:
     is_head: bool = False
 
 
+def ref_arg(ref, refs) -> str:
+    """git 에 넘길 이름. 짧은 이름이 다른 것도 뜻할 수 있으면 전체 이름을 쓴다(태그·원격과 이름이 같은 브랜치, "heads/x",
+    git 이 스스로 쓰는 FETCH_HEAD·stash 등). 겹치지 않으면 짧은 이름이라야 머지 메시지가 읽기 좋다."""
+    means = {p + ref.name for p in ("refs/", "refs/tags/", "refs/heads/", "refs/remotes/")}     # git 이 찾는 차례
+    clear = [o.full for o in refs if o.full in means] == [ref.full]
+    return ref.name if clear and not re.fullmatch(r"(.*_)?HEAD|stash|AUTO_MERGE", ref.name) else ref.full
+
+
+def short_ref(full: str) -> str:
+    """화면에 쓸 이름. git 이 줄여 주는 이름은 태그와 겹치면 "heads/x" 가 되므로 전체 이름에서 앞부분만 뗀다."""
+    return re.sub(r"^refs/(heads|remotes|tags)/", "", full)
+
+
+def _has_terminal() -> bool:
+    """git·ssh 가 아이디나 암호를 묻고 답을 받을 터미널이 있는지(리눅스·맥의 터미널에서 띄운 앱).
+    앱을 백그라운드(&)로 띄웠으면 없는 것이다. 그때 git 이 터미널에 물으면 리눅스가 앱까지 정지시킨다."""
+    if os.name == "nt":
+        return False
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _spawn_opts() -> dict:
+    """git 을 띄울 때의 공통 옵션. 답을 받을 터미널이 없으면 떼어 내서, 묻지 못하고 바로 실패하게 한다."""
+    return {"creationflags": _NO_WINDOW, "start_new_session": os.name != "nt" and not _has_terminal()}
+
+
 @dataclass
 class RepoStatus:
     branch: str = "(detached)"
@@ -409,30 +469,36 @@ class GitClient:
         self.encoding_override = {}      # {경로: 사용자가 고른 인코딩}
 
     # ------------------------------------------------------------------ core
-    def _run(self, *args, check=True, stdin_text=None, env=None) -> str:
-        cmd = [*_GIT, *args]
+    def _exec(self, args, data: bytes = None, env=None) -> tuple:
+        """git 을 한 번 부르고 (종료 코드, 표준 출력 바이트, 오류 글)을 돌려준다. 진행률을 읽는 _run_streaming 말고는
+        모두 여기를 거친다. 설정 고정, 환경, 폴더 신뢰, 글자 읽기가 부르는 자리마다 달라지지 않게."""
+        args = list(args)
+        command = next((a for i, a in enumerate(args) if not a.startswith("-") and args[i - 1:i] != ["-c"]), "")
+        if command in ("log", "diff", "show", "reset", "format-patch") and "--" not in args:
+            args.append("--")       # 없으면 HEAD(윈도우는 head 도)라는 파일·폴더가 있을 때 어느 쪽인지 몰라 멈춘다
         GitClient.last_command = "git " + " ".join(args)[:100]
-        # 파일 이름 목록(-z). 리눅스에는 utf-8 이 아닌 이름(cp949 한글)도 있어, 바이트를 잃지 않게 읽어야 다시 git 에 넘길 수 있다
-        names = os.name != "nt" and "-z" in args
-
-        def text(data: bytes) -> str:
-            if names:
-                return data.decode("utf-8", "surrogateescape")
-            return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+        # 표준 입력을 비워 둔다. 터미널에서 띄운 앱이면 훅이 그 터미널의 입력을 끝없이 기다린다
+        feed = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
 
         def run():
             # 오류 출력은 파일로 받는다. 훅이 백그라운드로 띄운 프로그램이 파이프를 물려받으면 그것이 끝날 때까지 기다리게 된다
             with tempfile.TemporaryFile() as err:
-                proc = subprocess.run(
-                    cmd, cwd=self.workdir, input=None if stdin_text is None else stdin_text.encode("utf-8"),
-                    stdout=subprocess.PIPE, stderr=err, creationflags=_NO_WINDOW, env=env or _git_env())
+                proc = subprocess.run([*_GIT, *args], cwd=self.workdir, stdout=subprocess.PIPE, stderr=err,
+                                      env=env or _git_env(), **_spawn_opts(), **feed)
                 err.seek(0)
-                return proc.returncode, text(proc.stdout), message_text(err.read())
+                return proc.returncode, proc.stdout, message_text(err.read())
         code, out, err = run()
         if code != 0 and self._trust_if_refused(err):
             code, out, err = run()
+        return code, out, err
+
+    def _run(self, *args, check=True, stdin_text=None, env=None) -> str:
+        code, data, err = self._exec(args, None if stdin_text is None else stdin_text.encode("utf-8"), env)
+        # 파일 이름 목록(-z). 리눅스에는 utf-8 이 아닌 이름(cp949 한글)도 있어, 바이트를 잃지 않게 읽어야 다시 git 에 넘길 수 있다
+        out = data.decode("utf-8", "surrogateescape") if os.name != "nt" and "-z" in args else \
+            data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
         if check and code != 0:
-            raise GitError(list(args), code, _with_hint(out), _with_hint(err))      # 오류를 표준 출력으로 내는 명령도 있다
+            raise GitError(list(args), code, out, err, from_git=True)
         return out
 
     def _on_paths(self, args, paths, check=True) -> str:
@@ -449,9 +515,9 @@ class GitClient:
 
     def _diff_text(self, *args, encoding: str = None) -> str:
         """diff 를 바이트로 받아, 본문은 파일의 인코딩으로 읽는다(줄 끝 \r 도 남겨야 패치가 적용된다)."""
-        cmd = [*_GIT, *args]
-        data = subprocess.run(cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              creationflags=_NO_WINDOW, env=_git_env()).stdout
+        code, data, err = self._exec(args)
+        if code != 0:       # 빈 diff 로 보이면 바뀐 것이 없는 줄 안다
+            raise GitError(list(args), code, "", err, from_git=True)
         head, mark, body = data.partition(b"\n@@")
         raw = mark + body
         self._diff_lossy = False
@@ -468,21 +534,21 @@ class GitClient:
             text, self._diff_encoding = decode_text(raw)
         return head.decode("utf-8", "surrogateescape") + text      # 이름의 바이트를 지켜야 헝크 패치가 적용된다
 
-    def _mixed_text(self, *args, check=False) -> str:
+    def _mixed_text(self, *args) -> str:
         """커밋 diff·blame 처럼 여러 파일 내용이 섞인 출력은 줄마다 인코딩을 알아내 읽는다(cp949 파일이 섞여도 안 깨지게)."""
-        cmd = [*_GIT, *args]
-        GitClient.last_command = "git " + " ".join(args)[:100]
-        proc = subprocess.run(cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              creationflags=_NO_WINDOW, env=_git_env())
-        if check and proc.returncode != 0:
-            raise GitError(list(args), proc.returncode, "", proc.stderr.decode("utf-8", "replace"))
+        code, out, err = self._exec(args)
+        if code != 0 and "files to diff" in err:        # 문서를 글로 바꾸는 프로그램(textconv)이 없는 PC. 바꾸지 않고 읽는다
+            at = 1 if args[0].startswith("--") else 0
+            code, out, err = self._exec([*args[:at + 1], "--no-textconv", *args[at + 1:]])
+        if code != 0:
+            raise GitError(list(args), code, "", err, from_git=True)
 
         def line(raw: bytes) -> str:
             try:
                 return raw.decode("utf-8")
             except UnicodeDecodeError:   # blame 은 작성자(utf-8)와 내용(cp949)이 한 줄에 있어 ") " 에서 나눠 읽는다
                 return ") ".join(decode_text(part)[0] for part in raw.split(b") ", 1))
-        return "\n".join(line(raw.rstrip(b"\r")) for raw in proc.stdout.split(b"\n"))
+        return "\n".join(line(raw.rstrip(b"\r")) for raw in out.split(b"\n"))
 
     @staticmethod
     def reset_cancel():
@@ -552,10 +618,10 @@ class GitClient:
                 raise Cancelled()
             started = time.time() - 2       # 파일 시각이 거친 디스크(FAT 은 2초)도 있다
             proc = subprocess.Popen(
-                cmd, cwd=self.workdir,
+                cmd, cwd=self.workdir, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 encoding="latin-1",         # 바이트 그대로 받아 줄마다 인코딩을 알아낸다
-                creationflags=_NO_WINDOW, env=env,
+                env=env, **_spawn_opts(),
             )
             if cancelable:
                 GitClient._stream_proc = proc
@@ -568,13 +634,18 @@ class GitClient:
                     box.put(decode_text(raw_line.rstrip("\r\n").encode("latin-1"))[0])
                 box.put(None)
             threading.Thread(target=read, daemon=True).start()
+            quiet = 0
             while True:
                 try:
                     line = box.get(timeout=1)
                 except queue.Empty:
                     if proc.poll() is not None:
                         break
+                    quiet += 1
+                    if quiet == 5 and on_progress and _has_terminal() and not any("%" in x for x in lines):
+                        on_progress(tr("응답을 기다립니다. 앱을 띄운 터미널이 아이디나 암호를 묻고 있는지 보세요."))
                     continue
+                quiet = 0
                 if line is None:
                     break
                 if not line:
@@ -595,7 +666,7 @@ class GitClient:
         if check and proc.returncode != 0:
             # 진행률 줄은 수백 줄이라 그대로 두면 오류 창이 화면을 넘고 정작 까닭은 맨 아래에 묻힌다
             out = re.sub(r"(?m)^.*: +\d+% \(\d+/\d+\).*\n?", "", out)
-            raise GitError(list(args), proc.returncode, _with_hint(out), "")
+            raise GitError(list(args), proc.returncode, out, "", from_git=True)
         return out
 
     # -------------------------------------------------------------- discovery
@@ -615,12 +686,9 @@ class GitClient:
     def repo_error(path: str) -> str:
         """find_repo 가 실패한 이유(git 이 낸 오류 그대로)."""
         try:
-            return subprocess.run(
-                ["git", "rev-parse", "--show-toplevel"], cwd=path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
-            ).stderr.strip()
+            return GitClient(path)._exec(["rev-parse", "--show-toplevel"])[2].strip()
         except OSError as e:
-            return str(e)
+            return error_text(e)
 
     @staticmethod
     def inside_git_dir(path: str) -> bool:
@@ -721,7 +789,7 @@ class GitClient:
             if not line:
                 if cur:
                     res.append((os.path.normpath(cur.get("worktree", "")),
-                                cur.get("branch", "(detached)").replace("refs/heads/", ""),
+                                short_ref(cur.get("branch", "(detached)")),
                                 cur.get("HEAD", "")))
                 cur = {}
                 continue
@@ -770,7 +838,12 @@ class GitClient:
         """[(경로, 상태, 커밋), ...] 상태: 정상/초기화 안 됨/다른 커밋/충돌."""
         if not os.path.exists(os.path.join(self.workdir, ".gitmodules")):
             return []      # 윈도우에서 submodule status 는 2초 가까이 걸리므로 서브모듈이 있을 때만 부른다
-        out = self._run("submodule", "status", "--recursive", check=False)
+        code, data, _err = self._exec(["submodule", "status", "--recursive"])
+        out = data.decode("utf-8", "replace")
+        if code != 0:       # .gitmodules 에 적히지 않은 안쪽 저장소가 있으면 git 이 거기서 멈춘다. 적힌 것만 하나씩 읽는다
+            listed = self._run("config", "-z", "--file", ".gitmodules", "--get-regexp", r"\.path$", check=False)
+            out = "\n".join(self._run("submodule", "status", "--recursive", "--", item.split("\n", 1)[1], check=False)
+                            for item in listed.split("\0") if "\n" in item)
         res = []
         for line in out.splitlines():
             if not line.strip():
@@ -900,14 +973,13 @@ class GitClient:
     def commits_between(self, base: str, tip: str = "HEAD") -> list:
         """base(제외) ~ tip 사이 커밋, 과거 -> 최신 순(인터랙티브 리베이스 목록용)."""
         out = self._run("log", "--reverse", "--topo-order", "--no-merges",   # git 의 기본 목록처럼 머지 커밋은 뺀다
-                        f"--pretty=format:{self._LOG_FMT}", f"{base}..{tip}", check=False)
+                        f"--pretty=format:{self._LOG_FMT}", f"{base}..{tip}")
         return self._parse_commits(out)
 
     # ------------------------------------------------------------------ refs
     def refs(self) -> list:
         fmt = _UNIT.join([
-            "%(refname)", "%(refname:short)", "%(objectname)",
-            "%(upstream:short)", "%(HEAD)", "%(upstream:track)",
+            "%(refname)", "%(objectname)", "%(upstream)", "%(HEAD)", "%(upstream:track)",
         ])
         out = self._run(
             "for-each-ref", f"--format={fmt}",
@@ -917,7 +989,7 @@ class GitClient:
         for line in out.splitlines():
             if not line.strip():
                 continue
-            full, short, oid, upstream, head, track = (line.split(_UNIT) + [""] * 6)[:6]
+            full, oid, upstream, head, track = (line.split(_UNIT) + [""] * 5)[:5]
             if full.startswith("refs/heads/"):
                 kind = "local"
             elif full.startswith("refs/remotes/"):
@@ -934,13 +1006,12 @@ class GitClient:
                         ahead = int(piece[6:])
                     elif piece.startswith("behind "):
                         behind = int(piece[7:])
-            if kind != "other":   # 태그와 이름이 같은 브랜치를 git 은 "heads/이름" 으로 줄여 주므로 전체 이름에서 만든다
-                short = full.split("/", 2)[2]
+            short = short_ref(full)
             if kind == "remote" and short.endswith("/HEAD"):
                 continue
             result.append(Ref(
                 name=short, full=full, kind=kind, target=oid,
-                upstream=re.sub("^remotes/", "", upstream), ahead=ahead, behind=behind,
+                upstream=short_ref(upstream), ahead=ahead, behind=behind,
                 is_head=(head == "*"),
             ))
         return result
@@ -975,9 +1046,8 @@ class GitClient:
     # ------------------------------------------------------------------ diff
     def _blob(self, spec: str) -> bytes:
         """git 이 가진 파일 내용. 없으면 빈 바이트."""
-        proc = subprocess.run(["git", "cat-file", "blob", spec], cwd=self.workdir, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, creationflags=_NO_WINDOW, env=_git_env())
-        return proc.stdout if proc.returncode == 0 else b""
+        code, out, _err = self._exec(["cat-file", "blob", spec])
+        return out if code == 0 else b""
 
     def encoding_info(self, path: str, staged: bool = False, commit: str = None, orig_path: str = None) -> dict:
         """비교 화면에 보일 파일의 (이전, 지금) 내용으로 인코딩을 살핀다.
@@ -1005,7 +1075,10 @@ class GitClient:
         args = ["--literal-pathspecs", "diff", "--submodule=short", *opts, *_DIFF_OPTS]
         text = self._diff_text(*args, "--no-textconv", "--", *paths, encoding=enc)
         if "\nBinary files " in text and "\n@@ " not in text:
-            return self._diff_text(*args, "--", *paths, encoding=enc)
+            try:
+                return self._diff_text(*args, "--", *paths, encoding=enc)
+            except GitError:        # 변환하는 프로그램이 없는 PC
+                pass
         return text
 
     def diff(self, path: str, staged: bool, conflicted: bool = False, orig_path: str = None) -> str:
@@ -1059,14 +1132,14 @@ class GitClient:
 
     def _branch_of(self, rev: str) -> str:
         """rev 를 가리키는 브랜치 이름. 없으면 짧은 해시."""
-        names = self._run("for-each-ref", "--points-at", rev, "--format=%(refname:short)",
+        names = self._run("for-each-ref", "--points-at", rev, "--format=%(refname)",
                           "refs/heads", "refs/remotes", check=False).split()
-        names = [n for n in names if not n.endswith("/HEAD")]
+        names = [short_ref(n) for n in names if not re.match("refs/remotes/.*/HEAD$", n)]
         return ", ".join(names[:2]) or self._run("rev-parse", "--short", rev, check=False).strip()
 
     def conflict_sides(self, path: str) -> tuple:
         """충돌 파일의 (ours 설명, theirs 설명) — 어느 브랜치의 파일인지 이름으로 알려 준다."""
-        current = self._run("symbolic-ref", "-q", "--short", "HEAD", check=False).strip() or self._branch_of("HEAD")
+        current = short_ref(self._run("symbolic-ref", "-q", "HEAD", check=False).strip()) or self._branch_of("HEAD")
         ours = tr(f"현재 브랜치 '{current}' 의 파일")
         gd = self._git_dir()
 
@@ -1080,7 +1153,7 @@ class GitClient:
         for d in ("rebase-merge", "rebase-apply"):     # 리베이스 중에는 ours 가 "올라탈 곳" 이다
             onto = read(d, "onto")
             if onto:
-                branch = read(d, "head-name").replace("refs/heads/", "")
+                branch = short_ref(read(d, "head-name"))
                 return (tr(f"'{self._branch_of(onto)}' 의 파일 (올라탈 대상)"),
                         tr(f"'{branch}' 의 파일 (리베이스 중인 내 커밋)"))
         for head in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
@@ -1092,7 +1165,7 @@ class GitClient:
         blob = next((e[1] for e in entry if e[2] == "3"), "")
         for line in self._run("stash", "list", "--format=%gd%x09%gs", check=False).splitlines():
             ref, _, subject = line.partition("\t")
-            if blob and self._run("rev-parse", "-q", "--verify", f"{ref}:{path}", check=False).strip() == blob:
+            if blob and self._run("rev-parse", "-q", "--verify", f"refs/{ref}:{path}", check=False).strip() == blob:
                 where = subject.split(":")[0].split(" on ")[-1].replace("On ", "")
                 return ours, tr(f"'{where}' 에서 작업하던 내 파일 ({ref} 에 보관)")
         return ours, tr("가져오던 쪽의 파일")
@@ -1169,7 +1242,7 @@ class GitClient:
 
     def commit_files(self, commit_hash: str) -> list:
         """커밋에서 변경된 파일 목록(우측 파일 패널용). FileChange 를 재사용한다."""
-        out = self._run("show", "-m", "--first-parent", "--name-status", "-z", "--format=", commit_hash, check=False)
+        out = self._run("show", "-m", "--first-parent", "--name-status", "-z", "--format=", commit_hash)
         files = []
         tokens = iter(out.split("\0"))     # -z: 따옴표·탭이 든 이름도 바뀌지 않고 온다
         for status in tokens:
@@ -1185,11 +1258,11 @@ class GitClient:
             ["--format=", commit_hash, "--", path]
         enc = self.encoding_override.get(path)
         if enc:
-            proc = subprocess.run([*_GIT, "--literal-pathspecs",
-                                   "show", *_DIFF_OPTS, "-m", "--first-parent", *paths],
-                                  cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  creationflags=_NO_WINDOW, env=_git_env())
-            head, mark, body = proc.stdout.partition(b"\n@@")
+            args = ["--literal-pathspecs", "show", *_DIFF_OPTS, "-m", "--first-parent", *paths]
+            code, out, err = self._exec(args)
+            if code != 0:
+                raise GitError(args, code, "", err, from_git=True)
+            head, mark, body = out.partition(b"\n@@")
             return head.decode("utf-8", "replace") + (mark + body).decode(enc, "replace").replace("\r\n", "\n")
         return self._mixed_text("--literal-pathspecs", "show", *_DIFF_OPTS, "-m", "--first-parent", *paths)
 
@@ -1198,8 +1271,7 @@ class GitClient:
 
         path: 그 파일. 이름만 등록한 새 파일(git add -N)은 등록을 풀어야 헝크를 스테이지할 수 있다.
 
-        text=True 서브프로세스는 Windows 에서 stdin 에 쓰는 '\\n'을 '\\r\\n'으로
-        바꿔버려 패치의 컨텍스트 라인이 깨진다. 그래서 바이트로 직접 넘긴다.
+        줄 끝이 바뀌면 패치의 앞뒤 줄이 맞지 않으므로 바이트로 넘긴다.
         """
         args = ["apply", "--whitespace=nowarn"]
         if cached:
@@ -1209,31 +1281,24 @@ class GitClient:
         args.append("-")
         if self._diff_lossy:
             raise GitError(args, 1, "", tr("인코딩이 섞였거나 손실이 있어 헝크 단위로 적용할 수 없습니다. 파일 단위로 처리하세요."))
-        cmd = [*_GIT, *args]
         head, mark, body = patch_text.partition("\n@@")    # 머리글은 utf-8, 본문은 파일의 인코딩
         data = head.encode("utf-8", "surrogateescape") + (mark + body).encode(self._diff_encoding)
         named = cached and not reverse and path in self._name_only()
         if named:
             self.unstage([path])
-        proc = subprocess.run(
-            cmd, cwd=self.workdir, input=data, env=_git_env(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=_NO_WINDOW,
-        )
-        if proc.returncode != 0:
+        code, _out, err = self._exec(args, data)
+        if code != 0:
             if named:
                 self._on_paths(["add", "-N"], [path])
-            raise GitError(args, proc.returncode,
-                           proc.stdout.decode("utf-8", "replace"),
-                           proc.stderr.decode("utf-8", "replace"))
+            raise GitError(args, code, "", err, from_git=True)
 
     def reflog(self, limit: int = 300) -> str:
-        return self._run("reflog", "--date=iso", f"-n{limit}", check=False)
+        return self._run("reflog", "--date=iso", f"-n{limit}") if self.head_hash() else ""
 
     def blame(self, path: str) -> str:
-        args = ["--literal-pathspecs", "-c", "blame.coloring=none", "blame", "-w", "--date=short", "--", path]
+        args = ["--literal-pathspecs", "blame", "-w", "--date=short", "--", path]
         try:
-            return self._mixed_text(*args, check=True)
+            return self._mixed_text(*args)
         except GitError:
             if not (path in self.tracked_files() and self.head_hash()):
                 return ""       # 추적하지 않는 파일. 화면이 그렇게 안내한다
@@ -1246,8 +1311,10 @@ class GitClient:
 
     def file_log(self, path: str, limit: int = 300) -> str:
         fmt = "%h  %ad  %an : %s"
+        if not self.head_hash():
+            return ""
         return self._run("--literal-pathspecs", "log", "--follow", f"--pretty=format:{fmt}", "--date=short",
-                         f"-n{limit}", "--", path, check=False)
+                         f"-n{limit}", "--", path)
 
     # ------------------------------------------------------- staging / commit
     def stage(self, paths):
@@ -1369,7 +1436,7 @@ class GitClient:
 
     def diff_refs(self, a: str, b: str) -> str:
         """두 ref/커밋 사이 전체 diff(a 기준으로 b 에서 바뀐 것)."""
-        return self._mixed_text("diff", *_DIFF_OPTS, a, b, "--", check=True)
+        return self._mixed_text("diff", *_DIFF_OPTS, a, b, "--")
 
     def gc(self) -> str:
         return self._run("gc")
@@ -1468,11 +1535,11 @@ class GitClient:
         return self._run("--literal-pathspecs", "commit", "--only", "-F", "-", "--", *paths, stdin_text=message)
 
     def last_commit_message(self) -> str:
-        return self.commit_message("HEAD")
+        return self.commit_message("HEAD") if self.head_hash() else ""
 
     def commit_message(self, rev: str) -> str:
         """커밋 전체 메시지(제목 + 본문)."""
-        return self._run("log", "-1", "--pretty=%B", rev, "--", check=False).rstrip("\n")
+        return self._run("log", "-1", "--pretty=%B", rev, "--").rstrip("\n")
 
     # ------------------------------------------------------------ branches
     def unmerged(self) -> list:
@@ -1806,6 +1873,7 @@ class GitClient:
         return out
 
     def stash_apply(self, ref: str, pop=False):
+        ref = "refs/" + ref         # "stash" 라는 브랜치가 있으면 stash@{0} 은 어느 쪽인지 알 수 없다
         clean = not self.unmerged()     # 이미 충돌 중이면 남의 충돌을 건드리지 않는다
         try:
             return self._run("stash", "pop" if pop else "apply", ref)
@@ -1822,7 +1890,7 @@ class GitClient:
         return dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
 
     def stash_drop(self, ref: str):
-        return self._run("stash", "drop", ref)
+        return self._run("stash", "drop", "refs/" + ref)
 
     # -------------------------------------------------------------- network
     # fetch.pruneTags 설정이 있으면 --prune 이 아직 올리지 않은 로컬 태그까지 지운다
@@ -1838,7 +1906,9 @@ class GitClient:
     def _refuse_overwriting(self, target: str, args):
         """target 이 새로 넣는 파일이 이미 디스크에 있고 git 이 모르는 파일이면 멈춘다.
         fast-forward 는 무시 파일(로컬 설정 등)을 말없이 덮어쓰고, 그 내용은 어디에도 남지 않는다."""
-        out = self._run("diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", target, check=False)
+        if not self.head_hash() or not self._rev(target):
+            return
+        out = self._run("diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", target)
         tracked = set(self._run("ls-files", "-z").split("\0"))
         risk = [p for p in out.split("\0")
                 if p and p not in tracked and os.path.lexists(os.path.join(self.workdir, p))]
@@ -1932,7 +2002,7 @@ class GitClient:
         업스트림 이름이 다르면(origin/main 에서 만든 브랜치 등) push.default=upstream 일 때만 그쪽으로 올린다."""
         def get(*a):
             return self._run(*a, check=False).strip()
-        branch = get("symbolic-ref", "--short", "-q", "HEAD")
+        branch = short_ref(get("symbolic-ref", "-q", "HEAD"))
         if not branch:
             return None
         merge = get("config", "--get", f"branch.{branch}.merge")
@@ -1964,7 +2034,7 @@ class GitClient:
         rec = {"remote": remote, "ref": ref, "after": self.head_hash(), "branch": branch,
                # 취소하면 git 출력을 못 읽으므로 마지막으로 본 원격 위치를 적어 둔다. 비었으면 없던 브랜치
                "before": self._rev(ref.replace("refs/heads/", f"refs/remotes/{remote}/", 1)),
-               "upstream": self._run("for-each-ref", "--format=%(upstream:short)", branch, check=False).strip()
+               "upstream": self._run("for-each-ref", "--format=%(upstream)", branch, check=False).strip()
                if set_upstream_branch and branch else None}
         self._undo.pop("push", None)
         self._undo["pending"] = rec
@@ -2021,9 +2091,8 @@ class GitClient:
                 raise
         self._undo.pop("push", None)
         if rec["upstream"] is not None and not rec["before"]:       # 그 Push 가 정한 업스트림도 전으로
-            name = rec["branch"].replace("refs/heads/", "", 1)
             self._run("branch", *([f"--set-upstream-to={rec['upstream']}"] if rec["upstream"] else ["--unset-upstream"]),
-                      name, check=False)
+                      short_ref(rec["branch"]), check=False)
         return out
 
     # ---------------------------------------------------------------- misc

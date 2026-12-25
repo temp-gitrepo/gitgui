@@ -490,6 +490,8 @@ EN = {
     '커밋 메시지 칸에 넣었습니다(작업 트리 행에서 커밋)': 'Put into the commit message box (commit from the working tree row)',
     '{}를 복사했습니다': 'Copied {}',
     '패치를 저장할 폴더': 'Folder to save the patch in',
+    '패치 저장': 'Save patch',
+    '응답을 기다립니다. 앱을 띄운 터미널이 아이디나 암호를 묻고 있는지 보세요.': 'Waiting for a reply. Check whether the terminal that started the app is asking for a user name or password.',
     '패치 저장 실패': 'Saving the patch failed',
     '패치 저장: {}': 'Patch saved: {}',
     '새 태그': 'New tag',
@@ -642,4 +644,15 @@ EN.update({
     "작업 폴더에 없는 파일입니다: {}": "This file is not in the working folder: {}",
     "서브모듈은 되돌리지 않았습니다. 안쪽 변경은 그 서브모듈을 열어 되돌리고, 기록된 커밋으로 돌리려면 '서브모듈 모두 초기화/업데이트'를 쓰세요.":
         "Submodules were not discarded. Open the submodule to discard changes inside it, or use 'Init/update all submodules' to go back to the recorded commit.",
+    "git 이 이 작업을 하지 못했습니다. 까닭은 아래에 있는 git 의 글에 있습니다.": "Git could not do this. The reason is in the message from git below.",
+    "권한이 없거나 다른 프로그램이 쓰고 있는 파일입니다.": "You do not have permission, or another program is using the file.",
+    "파일이나 폴더가 없습니다. 그 사이에 지웠거나 옮겼을 수 있습니다.": "The file or folder does not exist. It may have been deleted or moved.",
+    "디스크에 남은 공간이 없습니다.": "There is no space left on the disk.",
+    "읽기만 할 수 있는 디스크입니다.": "The disk is read-only.",
+    "파일을 읽거나 쓰지 못했습니다.": "The file could not be read or written.",
+    "아직 합치지 않은 커밋이 있는 브랜치입니다. 지우면 그 커밋을 찾기 어려워집니다.":
+        "This branch has commits that are not merged yet. They are hard to find after you delete it.",
+    "git 설정에 이 git 이 읽지 못하는 값이 있습니다. 저장소 메뉴의 'Git 설정 파일 편집'에서 아래 이름의 설정을 고치거나 지우세요.":
+        "The git configuration has a value that this git cannot read. Fix or remove the setting named below in 'Edit Git config file' in the Repository menu.",
+    "예상치 못한 오류가 발생했습니다(로그에 남겼습니다):": "An unexpected error occurred (it was written to the log):",
 })
